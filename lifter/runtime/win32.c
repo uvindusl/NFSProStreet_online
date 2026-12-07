@@ -719,6 +719,8 @@ static void resolve_case(char *path) {
 static struct { const char *name; uint32_t def; } const k_reg_defaults[] = {
     { "NotFirstTime", 1 },
     { "g_PerformanceLevel", 5 },
+    { "g_Width", 1280 },
+    { "g_Height", 720 },
     { NULL, 0 }
 };
 #define REG_MAX 64

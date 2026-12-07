@@ -662,7 +662,9 @@ export class Player {
       const lin = (f: number) => f >= 2 ? 'linear' : 'nearest';
       const desc: GPUSamplerDescriptor = { addressModeU: ADDR[u] ?? 'repeat', addressModeV: ADDR[v] ?? 'repeat', addressModeW: ADDR[ww] ?? 'repeat',
         magFilter: lin(mag), minFilter: lin(min), mipmapFilter: mip >= 2 ? 'linear' : 'nearest', lodMaxClamp: mip === 0 ? 0 : 32 };
-      if (mag >= 2 && min >= 2 && mip >= 2 && (min === 3 || mag === 3) && aniso > 1) desc.maxAnisotropy = Math.min(16, aniso);
+      if (mag >= 2 && min >= 2 && mip >= 2) {
+        desc.maxAnisotropy = (min === 3 || mag === 3) && aniso > 1 ? Math.min(16, aniso) : 4;
+      }
       s = this.dev.createSampler(desc);
     }
     this.samplers.set(key, s);
