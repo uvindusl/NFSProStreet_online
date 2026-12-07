@@ -893,7 +893,7 @@ export class Player {
   // objects go only when the page's garbage collector runs)
   private g1s = new Map<string, GPUBindGroup>();
   private dummyViews: GPUTextureView[] = [];
-  private samplerKey(S: Int32Array): string {
+  private samplerKey(S: Uint32Array): string {
     return `${S[1]},${S[2]},${S[3]},${S[5]},${S[6]},${S[7]},${S[10]}`;
   }
   private g1(samp: number, vsamp: number): GPUBindGroup {
