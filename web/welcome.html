@@ -2992,13 +2992,10 @@
         function normalizeSavePath(p) {
           const clean = String(p || "").replace(/\\/g, "/").replace(/^\/+/, "");
           if (!clean) return "";
-          const idx = clean.indexOf("NFS ProStreet/");
-          let rest = idx >= 0 ? clean.slice(idx + "NFS ProStreet/".length) : clean;
-          rest = rest.replace(/^\/+/, "");
-          if (!rest) return "";
-          if (idx < 0 && (rest === "registry.txt" || rest === "autotest-script.txt")) return rest;
-          if (rest.includes("/")) return "NFS ProStreet/" + rest;
-          return "NFS ProStreet/" + rest + "/" + rest;
+          const base = clean.split("/").filter(Boolean).pop() || "";
+          if (!base) return "";
+          if (base === "registry.txt" || base === "autotest-script.txt") return base;
+          return "NFS ProStreet/" + base;
         }
 
         async function refreshSaves() {
@@ -3008,19 +3005,11 @@
             let entries = await walkSaveDir(dir);
             let migrated = false;
             for (const entry of entries) {
-              const isRootFlat =
-                !entry.path.includes("/") &&
-                entry.name !== "registry.txt" &&
-                entry.name !== "autotest-script.txt";
-              const isOneLevelPsFlat = entry.path === "NFS ProStreet/" + entry.name;
-              if (isRootFlat || isOneLevelPsFlat) {
+              const target = normalizeSavePath(entry.path);
+              if (target && target !== entry.path) {
                 const bytes = await (await entry.handle.getFile()).arrayBuffer();
                 await entry.parent.removeEntry(entry.name);
-                await writeNestedFile(
-                  dir,
-                  "NFS ProStreet/" + entry.name + "/" + entry.name,
-                  bytes,
-                );
+                await writeNestedFile(dir, target, bytes);
                 migrated = true;
               }
             }

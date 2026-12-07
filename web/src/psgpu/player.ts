@@ -183,7 +183,14 @@ export class Player {
     this.quadL = dev.createBindGroupLayout({ entries: [
       { binding: 0, visibility: V | F, buffer: { type: 'uniform' } },
       { binding: 1, visibility: F, texture: {} }, { binding: 2, visibility: F, sampler: {} }] });
-    void dev.lost.then(i => log(`[gpu] device lost (${i.reason}): ${i.message}; last commands: ${this.recent.join(' | ')}`));
+    void dev.lost.then(i => {
+      const cmds: string[] = [];
+      for (let k = Math.max(0, this.recentN - 40); k < this.recentN; k++) {
+        const j = (k % 40) * 3;
+        cmds.push(`${this.recentRing[j]}:${(this.recentRing[j + 1] >>> 0).toString(16)},${(this.recentRing[j + 2] >>> 0).toString(16)}`);
+      }
+      log(`[gpu] device lost (${i.reason}): ${i.message}; last commands: ${cmds.join(' | ')}`);
+    });
     dev.addEventListener('uncapturederror', (e) => {
       this.stats.errors++;
       if (this.stats.errors <= 10) this.log(`[gpu] ${(e as GPUUncapturedErrorEvent).error.message.slice(0, 300)}`);
@@ -247,11 +254,16 @@ export class Player {
   // ---- commands ----
   private w(a: number, i: number) { return this.u32[a / 4 + i]; }
 
-  private recent: string[] = [];
+  private recentRing = new Int32Array(40 * 3);
+  private recentN = 0;
+  private dynOff: [number, number, number] = [0, 0, 0];
   private cmd(op: number, a: number, len: number): boolean {
     const w = (i: number) => this.u32[a / 4 + i];
-    this.recent.push(`${op}:${[0, 1, 2, 3, 4, 5, 6].slice(0, Math.min(7, len / 4)).map(i => w(i).toString(16)).join(',')}`);
-    if (this.recent.length > 40) this.recent.shift();
+    const rj = (this.recentN % 40) * 3;
+    this.recentRing[rj] = op;
+    this.recentRing[rj + 1] = len >= 4 ? (this.u32[a / 4] | 0) : 0;
+    this.recentRing[rj + 2] = len >= 8 ? (this.u32[a / 4 + 1] | 0) : 0;
+    this.recentN++;
     switch (op) {
       case Op.PAD: case Op.STATE: case Op.STATE_END: case Op.TSS: case Op.TRANSFORM: case Op.CLIPPLANE: case Op.STREAM_FREQ:
         if (op === Op.STREAM_FREQ && w(0) < 16) this.st[w(0)].freq = w(1);
@@ -811,7 +823,8 @@ export class Player {
     const p2 = this.pass!;
     void pass;
     p2.setPipeline(pipe);
-    p2.setBindGroup(0, this.g0, [this.vkOff, this.pkOff, dkOff]);
+    this.dynOff[0] = this.vkOff; this.dynOff[1] = this.pkOff; this.dynOff[2] = dkOff;
+    p2.setBindGroup(0, this.g0, this.dynOff);
     p2.setBindGroup(1, this.g1(PS.samp, VS.vsamp));
     // viewport and scissor, inside the target as WebGPU requires
     const vx = Math.max(0, Math.min(this.vp[0], T.w - 1)), vy = Math.max(0, Math.min(this.vp[1], T.h - 1));
@@ -880,34 +893,49 @@ export class Player {
   // objects go only when the page's garbage collector runs)
   private g1s = new Map<string, GPUBindGroup>();
   private dummyViews: GPUTextureView[] = [];
+  private samplerKey(S: Uint32Array): string {
+    return `${S[1]},${S[2]},${S[3]},${S[5]},${S[6]},${S[7]},${S[10]}`;
+  }
   private g1(samp: number, vsamp: number): GPUBindGroup {
     if (!this.dummyViews.length)
       this.dummyViews = [this.white.createView(), this.white.createView(), this.whiteCube.createView({ dimension: 'cube' }), this.vol.createView({ dimension: '3d' })];
-    const parts: (string | number)[] = [samp, vsamp];
-    const res: [GPUTextureView, string][] = [];
-    for (const [mask, n, s0] of [[samp, 16, 0], [vsamp, 4, 16]])
+    let key = `${samp}|${vsamp}`;
+    for (let s = 0; s < 16; s++) {
+      const d = (samp >>> (2 * s)) & 3;
+      if (!d) continue;
+      const t = this.texs.get(this.tex[s]);
+      const S = this.ss[s];
+      const tid = (t && t.dim === d && !this.passTexIds.has(t.id) && !t.format.startsWith('depth')) ? (this.inSubmit.add(t.gpu), t.id) : -d;
+      key += `|${tid}:${S[1]},${S[2]},${S[3]},${S[5]},${S[6]},${S[7]},${S[10]}`;
+    }
+    if (vsamp) {
+      for (let s = 0; s < 4; s++) {
+        const d = (vsamp >>> (2 * s)) & 3;
+        if (!d) continue;
+        const t = this.texs.get(this.tex[16 + s]);
+        const S = this.ss[16 + s];
+        const tid = (t && t.dim === d && !this.passTexIds.has(t.id) && !t.format.startsWith('depth')) ? (this.inSubmit.add(t.gpu), t.id) : -d;
+        key += `|${tid}:${S[1]},${S[2]},${S[3]},${S[5]},${S[6]},${S[7]},${S[10]}`;
+      }
+    }
+    let bg = this.g1s.get(key);
+    if (bg) return bg;
+    const entries: GPUBindGroupEntry[] = [];
+    for (let passIdx = 0; passIdx < 2; passIdx++) {
+      const mask = passIdx === 0 ? samp : vsamp;
+      const base = passIdx === 0 ? 0 : 32;
+      const s0 = passIdx === 0 ? 0 : 16;
+      const n = passIdx === 0 ? 16 : 4;
       for (let s = 0; s < n; s++) {
         const d = (mask >>> (2 * s)) & 3;
         if (!d) continue;
         const t = this.texs.get(this.tex[s0 + s]);
-        const S = this.ss[s0 + s];
-        const sk = [S[1], S[2], S[3], S[5], S[6], S[7], S[10]].join(',');
-        if (t && t.dim === d && !this.passTexIds.has(t.id) && !t.format.startsWith('depth')) {
-          res.push([t.view, sk]); parts.push(t.id, sk); this.inSubmit.add(t.gpu);
-        } else { res.push([this.dummyViews[d], sk]); parts.push(-d, sk); }
-      }
-    const key = parts.join('|');
-    let bg = this.g1s.get(key);
-    if (bg) return bg;
-    const entries: GPUBindGroupEntry[] = [];
-    let k = 0;
-    for (const [mask, base, n] of [[samp, 0, 16], [vsamp, 32, 4]])
-      for (let s = 0; s < n; s++) {
-        if (!((mask >>> (2 * s)) & 3)) continue;
-        const [view, sk] = res[k++];
+        const view = (t && t.dim === d && !this.passTexIds.has(t.id) && !t.format.startsWith('depth')) ? t.view : this.dummyViews[d];
+        const sk = this.samplerKey(this.ss[s0 + s]);
         entries.push({ binding: base + 2 * s, resource: view });
         entries.push({ binding: base + 2 * s + 1, resource: this.sampler(sk) });
       }
+    }
     bg = this.dev.createBindGroup({ layout: this.g1Layout(samp, vsamp), entries });
     if (this.g1s.size > 20000) this.g1s.clear();
     this.g1s.set(key, bg);
