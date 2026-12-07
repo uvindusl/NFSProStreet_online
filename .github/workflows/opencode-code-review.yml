@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   code-review:
-    # Skip fork PRs and first-time/external contributors (GITHUB_TOKEN is read-only for forks).
+    # Skip fork PRs and first-time contributors (GITHUB_TOKEN is read-only for forks).
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.author_association != 'FIRST_TIME_CONTRIBUTOR'
@@ -34,7 +34,6 @@ jobs:
         run: echo "$HOME/.opencode/bin" >> $GITHUB_PATH
 
       - name: Run code review
-        id: review
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
@@ -43,7 +42,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          DIFF=$(git diff --unified=5 "$BASE_SHA" "$HEAD_SHA" -- . ':!*.lock' ':!package-lock.json' ':!pnpm-lock.yaml' ':!yarn.lock' | head -c 120000)
+          # Truncate from a file instead of piping to `head`, which would trip
+          # `pipefail` via SIGPIPE on large diffs.
+          DIFF_FILE=$(mktemp)
+          git diff --unified=5 "$BASE_SHA" "$HEAD_SHA" -- . \
+            ':!*.lock' ':!package-lock.json' ':!pnpm-lock.yaml' ':!yarn.lock' > "$DIFF_FILE"
+          DIFF=$(head -c 120000 "$DIFF_FILE")
 
           PROMPT_FILE=$(mktemp)
           {
@@ -57,6 +61,7 @@ jobs:
             printf '%s\n' "6. **Specific Errors**: List any errors found in the code"
             printf '\n'
             printf '%s\n' "Format your response with clear sections. Be thorough but concise. Focus on actual code issues, not just general comments."
+            printf '%s\n' "Return only the final review in Markdown. Do not include tool calls, command output, or progress narration."
             printf '\n'
             printf 'Pull request title: %s\n' "$PR_TITLE"
             printf 'Pull request description: %s\n' "$PR_BODY"
@@ -65,18 +70,45 @@ jobs:
             printf '%s\n' "$DIFF"
           } > "$PROMPT_FILE"
 
-          REVIEW_OUTPUT=$(mktemp)
-          if opencode run --model opencode/big-pickle "$(cat "$PROMPT_FILE")" > "$REVIEW_OUTPUT" 2>&1; then
-            echo "review_ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "review_ok=false" >> "$GITHUB_OUTPUT"
-            echo "OpenCode review command failed; posting captured output for debugging." >> "$REVIEW_OUTPUT"
+          # JSONL output lets us discard tool/step events and keep only the
+          # final assistant message (the review itself).
+          JSONL=$(mktemp)
+          STDERR_FILE=$(mktemp)
+          set +e
+          timeout 20m opencode run --format json --archived \
+            --model opencode/big-pickle "$(cat "$PROMPT_FILE")" \
+            > "$JSONL" 2> "$STDERR_FILE"
+          STATUS=$?
+          set -e
+
+          FINAL_MSG=$(jq -r 'select(.type=="text") | .part.messageID' "$JSONL" 2>/dev/null | tail -1 || true)
+          REVIEW=""
+          if [ -n "$FINAL_MSG" ]; then
+            REVIEW=$(jq -r --arg m "$FINAL_MSG" \
+              'select(.type=="text" and .part.messageID==$m) | .part.text' "$JSONL" 2>/dev/null || true)
+          fi
+          if [ -z "$REVIEW" ]; then
+            REVIEW=$(jq -r 'select(.type=="text") | .part.text' "$JSONL" 2>/dev/null || true)
+          fi
+
+          if [ -z "$REVIEW" ]; then
+            if [ "$STATUS" -ne 0 ]; then
+              REVIEW=$(printf 'OpenCode review command failed (exit %s).\n\n```\n%s\n```' \
+                "$STATUS" "$(tail -c 4000 "$STDERR_FILE")")
+            else
+              REVIEW="OpenCode returned no review text."
+            fi
+          fi
+
+          if [ "$STATUS" -ne 0 ]; then
+            echo "opencode exited with status $STATUS"
+            tail -50 "$STDERR_FILE" || true
           fi
 
           {
             echo "## OpenCode Review"
             echo
-            cat "$REVIEW_OUTPUT"
+            printf '%s\n' "$REVIEW"
           } > /tmp/review_comment.md
 
       - name: Post review comment
@@ -85,7 +117,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          if [ ! -f /tmp/review_comment.md ]; then
+          if [ ! -s /tmp/review_comment.md ]; then
             echo "No review comment generated." > /tmp/review_comment.md
           fi
           gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body-file /tmp/review_comment.md
