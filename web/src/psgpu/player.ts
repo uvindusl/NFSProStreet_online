@@ -33,7 +33,15 @@ interface Shader { kind: number; mod: GPUShaderModule | null; ins: number[]; sam
 interface Target { view: GPUTextureView; tex: GPUTexture; w: number; h: number; format: GPUTextureFormat; key: string; texId: number }
 
 export interface PlayerStats { frames: number; draws: number; skipped: number; passes: number; pipelines: number; submits: number; errors: number; notes: string[];
-  texMB: number; bufMB: number; textures: number; buffers: number }
+  texMB: number; bufMB: number; textures: number; buffers: number;
+  /** page-thread replay cost, cumulative ms: pump() wall time, texture creation/upload/unpack, render pipeline creation */
+  pumpMs: number; pumpMsMax: number; uploadMs: number; uploadMsMax: number; pipeMs: number; pipeMsMax: number;
+  /** frames submitted and not yet reported done by the GPU (0..2): 2 means the game is waiting on the GPU */
+  inFlight: number;
+  /** the game thread's counters from the shared control page: frames it wrote, and times it blocked at GR_MAX_AHEAD */
+  gameFrames: number; waits: number;
+  /** game frames produced minus frames the page consumed (0..GR_MAX_AHEAD), and samples where that was at the max */
+  ahead: number; ahead2: number; aheadSamples: number }
 
 // D3DDECLTYPE: WebGPU format, the shader's scale for it, its components, BGRA
 const VFMT: [GPUVertexFormat, number, number, boolean][] = [
@@ -123,7 +131,9 @@ struct QO { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
 `;
 
 export class Player {
-  stats: PlayerStats = { frames: 0, draws: 0, skipped: 0, passes: 0, pipelines: 0, submits: 0, errors: 0, notes: [], texMB: 0, bufMB: 0, textures: 0, buffers: 0 };
+  stats: PlayerStats = { frames: 0, draws: 0, skipped: 0, passes: 0, pipelines: 0, submits: 0, errors: 0, notes: [], texMB: 0, bufMB: 0, textures: 0, buffers: 0,
+    pumpMs: 0, pumpMsMax: 0, uploadMs: 0, uploadMsMax: 0, pipeMs: 0, pipeMsMax: 0, inFlight: 0,
+    gameFrames: 0, waits: 0, ahead: 0, ahead2: 0, aheadSamples: 0 };
   private texBytes = new Map<number, number>();
   private u8!: Uint8Array; private u32!: Uint32Array; private i32!: Int32Array; private f32!: Float32Array;
   private ring = 0; private cap = 0; private tail = 0;
@@ -224,9 +234,25 @@ export class Player {
 
   /** Replays what the game has written, for at most `budget` ms; returns the frames presented. */
   pump(budget = 16): number {
+    const t0 = performance.now();
+    const n = this.pumpBody(budget);
+    const dt = performance.now() - t0;
+    this.stats.pumpMs += dt;
+    if (dt > this.stats.pumpMsMax) this.stats.pumpMsMax = dt;
+    this.stats.inFlight = this.inFlight;
+    return n;
+  }
+
+  private pumpBody(budget: number): number {
     this.views8();
-    if (this.inFlight >= 2) return 0;
     const t0 = performance.now(), c4 = this.ctl / 4;
+    const gf = Atomics.load(this.i32, c4 + 8), gd = Atomics.load(this.i32, c4 + 9);
+    this.stats.gameFrames = gf;
+    this.stats.waits = Atomics.load(this.i32, c4 + 11) >>> 0;
+    this.stats.ahead = gf - gd;
+    this.stats.aheadSamples++;
+    if (gf - gd >= 2) this.stats.ahead2++;
+    if (this.inFlight >= 2) return 0;
     let frames = 0;
     for (;;) {
       const head = Atomics.load(this.i32, c4 + 5) >>> 0;
@@ -330,9 +356,19 @@ export class Player {
   }
 
   private note(s: string) { if (!this.stats.notes.includes(s)) { this.stats.notes.push(s); this.log(`[gpu] ${s}`); } }
+  private addUpload(ms: number) { this.stats.uploadMs += ms; if (ms > this.stats.uploadMsMax) this.stats.uploadMsMax = ms; }
+  private addPipe(ms: number) { this.stats.pipeMs += ms; if (ms > this.stats.pipeMsMax) this.stats.pipeMsMax = ms; }
 
   // ---- resources ----
   private defTex(id: number, type: number, w: number, h: number, levels: number, fmt: number, usage: number) {
+    const t0 = performance.now();
+    this.defTexBody(id, type, w, h, levels, fmt, usage);
+    const ms = performance.now() - t0;
+    this.addUpload(ms);
+    if (ms > 20 && this.stats.notes.length < 20) this.note(`slow texture create ${id.toString(16)} ${w}x${h} x${levels}: ${ms.toFixed(0)} ms`);
+  }
+
+  private defTexBody(id: number, type: number, w: number, h: number, levels: number, fmt: number, usage: number) {
     this.free(id);
     w = Math.max(1, w); h = Math.max(1, h);
     const rt = (usage & 1) !== 0, depth = (usage & 2) !== 0 || isDepthFmt(fmt);
@@ -351,6 +387,14 @@ export class Player {
   }
 
   private texData(a: number, id: number, index: number, w: number, h: number, pitch: number, row0: number, rows: number) {
+    const t0 = performance.now();
+    this.texDataBody(a, id, index, w, h, pitch, row0, rows);
+    const ms = performance.now() - t0;
+    this.addUpload(ms);
+    if (ms > 20 && this.stats.notes.length < 20) this.note(`slow texture upload ${id.toString(16)} ${w}x${h} rows ${rows}: ${ms.toFixed(0)} ms`);
+  }
+
+  private texDataBody(a: number, id: number, index: number, w: number, h: number, pitch: number, row0: number, rows: number) {
     let t = this.texs.get(id), texture: GPUTexture, mip = 0, layer = 0, conv: Conv, format: GPUTextureFormat, fmt: number;
     if (t) {
       mip = index % t.levels; layer = Math.floor(index / t.levels); texture = t.gpu; conv = t.conv; format = t.format; fmt = t.fmt;
@@ -581,9 +625,11 @@ export class Player {
     const pk = `${kind}:${fmt}`;
     let pipe = this.quadPipes.get(pk);
     if (!pipe) {
+      const t0 = performance.now();
       pipe = this.dev.createRenderPipeline({ layout: this.dev.createPipelineLayout({ bindGroupLayouts: [this.quadL] }),
         vertex: { module: this.quadMod, entryPoint: 'vs' }, fragment: { module: this.quadMod, entryPoint: kind, targets: [{ format: fmt }] },
         primitive: { topology: 'triangle-strip' } });
+      this.addPipe(performance.now() - t0);
       this.quadPipes.set(pk, pipe);
     }
     const ub = this.dev.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -783,6 +829,7 @@ export class Player {
     if (pipe === undefined) {
       const layout = this.plLayout(PS.samp, VS.vsamp);
       this.dev.pushErrorScope('validation');
+      const tp = performance.now();
       pipe = this.dev.createRenderPipeline({
         layout,
         vertex: { module: VS.mod, entryPoint: 'main', buffers: vbl, constants: consts },
@@ -793,6 +840,7 @@ export class Player {
           stencilFront: stencilOn ? front_s : undefined, stencilBack: stencilOn ? back_s : undefined,
           stencilReadMask: stencilOn ? R[58] & 0xFF : 0xFF, stencilWriteMask: stencilOn ? R[59] & 0xFF : 0 } : undefined,
       });
+      this.addPipe(performance.now() - tp);
       const p = pipe;
       this.pipes.set(key, p);
       this.stats.pipelines++;
@@ -955,8 +1003,10 @@ export class Player {
     }
     this.submit();
     this.inFlight++;
+    this.stats.inFlight = this.inFlight;
     void this.dev.queue.onSubmittedWorkDone().then(() => {
       this.inFlight--;
+      this.stats.inFlight = this.inFlight;
       if (this.inFlight < 2) this.onWorkDone?.();
     });
     this.stats.frames++;
