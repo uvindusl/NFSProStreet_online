@@ -99,6 +99,7 @@ void sub_00463e90(CPU *c) { (void)c; }   /* Fastmem::Alloc, which dispatch.c's s
  * stays independent of the online runtime. */
 void coop_tick(unsigned long frame) { (void)frame; }
 void coop_on_file(const char *path) { (void)path; }
+/* 0 = "not handled": this test does not exercise Winsock HLE. */
 int ws2_call(CPU *c, const char *n, uint32_t *out_r) { (void)c; (void)n; (void)out_r; return 0; }
 
 /* Include actual runtime sources */
