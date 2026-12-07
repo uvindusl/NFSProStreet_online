@@ -259,11 +259,15 @@ void p.registered(9).then(({ ptr }) => {
       }
     }
   } catch {}
+  const kbDown = new Set<number>();
+  const padDown = new Set<number>();
+  const syncKey = (i: number) => set(i, kbDown.has(i) || padDown.has(i));
+  const dikOf = (code: string) => DIK[keyMap[code] ?? code] ?? 0;
   addEventListener('keydown', (e: KeyboardEvent) => {
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-    const k = DIK[keyMap[e.code] ?? e.code];
-    if (k) set(k, true);
+    const k = dikOf(e.code);
+    if (k) { kbDown.add(k); syncKey(k); }
     if (e.key === 'Backspace') postChar(8);
     else if (e.key === 'Enter') postChar(13);
     else if (e.key.length === 1) { const code = e.key.charCodeAt(0); if (code >= 32 && code <= 126) postChar(code); }
@@ -272,12 +276,44 @@ void p.registered(9).then(({ ptr }) => {
   addEventListener('keyup', (e: KeyboardEvent) => {
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-    const k = DIK[keyMap[e.code] ?? e.code]; if (k) { set(k, false); e.preventDefault(); }
+    const k = dikOf(e.code); if (k) { kbDown.delete(k); syncKey(k); e.preventDefault(); }
   });
-  addEventListener('blur', () => { views(); keys.subarray(0, 264).fill(0); });
+  addEventListener('blur', () => { kbDown.clear(); padDown.clear(); views(); keys.subarray(0, 264).fill(0); });
   canvas.addEventListener('mousedown', (e: MouseEvent) => set(256 + Math.min(e.button, 7), true));
   addEventListener('mouseup', (e: MouseEvent) => set(256 + Math.min(e.button, 7), false));
-  log('[input] keyboard, text typing and mouse buttons go to the game');
+  const nextPad = new Set<number>();
+  const pollGamepads = () => {
+    nextPad.clear();
+    const pads = navigator.getGamepads?.();
+    if (pads) {
+      for (const gp of pads) {
+        if (!gp || !gp.connected) continue;
+        const btn = (i: number, th = 0.25) => (gp.buttons[i]?.pressed || (gp.buttons[i]?.value ?? 0) > th);
+        const ax = (i: number) => gp.axes[i] ?? 0;
+        const want = (code: string, active: boolean) => {
+          if (!active) return;
+          const k = dikOf(code);
+          if (k) nextPad.add(k);
+        };
+        want('ArrowLeft', ax(0) < -0.25 || btn(14));
+        want('ArrowRight', ax(0) > 0.25 || btn(15));
+        want('ArrowUp', btn(7, 0.15) || ax(1) < -0.35 || btn(12));
+        want('ArrowDown', btn(6, 0.15) || ax(1) > 0.35 || btn(13));
+        want('Enter', btn(0));
+        want('Space', btn(1));
+        want('ShiftLeft', btn(2) || btn(3) || btn(4));
+        want('Escape', btn(8) || btn(9));
+        break;
+      }
+    }
+    for (const k of padDown) if (!nextPad.has(k)) { padDown.delete(k); syncKey(k); }
+    for (const k of nextPad) if (!padDown.has(k)) { padDown.add(k); syncKey(k); }
+    requestAnimationFrame(pollGamepads);
+  };
+  addEventListener('gamepadconnected', e => log(`[input] gamepad connected: ${(e as GamepadEvent).gamepad.id}`));
+  addEventListener('gamepaddisconnected', e => log(`[input] gamepad disconnected: ${(e as GamepadEvent).gamepad.id}`));
+  requestAnimationFrame(pollGamepads);
+  log('[input] keyboard, gamepad, text typing and mouse buttons go to the game');
 }).catch(x => log(`input: ${x}`));
 const usePsGpu = q.has('gpu') || env.PROSTREET_GPU === '1';
 let psStatsTimer: ReturnType<typeof setInterval> | null = null;
