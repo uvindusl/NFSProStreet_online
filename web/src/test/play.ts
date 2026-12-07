@@ -46,6 +46,72 @@ canvas.width = Math.max(1, Math.floor(W));
 canvas.height = Math.max(1, Math.floor(H));
 canvas.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;display:block;background:#000';
 document.body.append(canvas);
+const overlay = document.createElement('div');
+overlay.style.cssText = 'position:fixed;inset:0;z-index:30;display:flex;align-items:center;justify-content:center;padding:24px;background:radial-gradient(circle at top,#18202c,#07090d 70%);color:#eef2f7;font:14px/1.5 system-ui,-apple-system,sans-serif';
+const card = document.createElement('div');
+card.style.cssText = 'max-width:460px;width:100%;padding:24px;border-radius:14px;background:rgba(16,21,29,0.92);border:1px solid rgba(255,255,255,0.14);box-shadow:0 20px 60px rgba(0,0,0,0.6)';
+const ovTitle = document.createElement('h2');
+ovTitle.style.cssText = 'margin:0 0 8px;font:600 18px/1.3 system-ui,-apple-system,sans-serif;color:#fff';
+const ovBody = document.createElement('p');
+ovBody.style.cssText = 'margin:0;color:#b8c4d4;white-space:pre-line';
+const ovActions = document.createElement('div');
+ovActions.style.cssText = 'margin-top:16px;display:none;gap:10px;flex-wrap:wrap';
+const backLink = document.createElement('a');
+backLink.href = '/welcome.html';
+backLink.textContent = 'Back to Launcher';
+backLink.style.cssText = 'padding:8px 14px;border-radius:8px;background:#ff5a1f;color:#fff;text-decoration:none;font-weight:600';
+const reloadBtn = document.createElement('button');
+reloadBtn.type = 'button';
+reloadBtn.textContent = 'Reload';
+reloadBtn.style.cssText = 'padding:8px 14px;border-radius:8px;background:rgba(255,255,255,0.1);color:#fff;border:1px solid rgba(255,255,255,0.2);font-weight:600;cursor:pointer';
+reloadBtn.onclick = () => location.reload();
+ovActions.append(backLink, reloadBtn);
+card.append(ovTitle, ovBody, ovActions);
+overlay.append(card);
+document.body.append(overlay);
+const setOverlayStatus = (title: string, detail: string) => {
+  ovTitle.textContent = title;
+  ovBody.textContent = detail;
+};
+const showOverlayError = (title: string, detail: string): never => {
+  overlay.style.display = 'flex';
+  card.style.borderColor = 'rgba(255,95,86,0.55)';
+  ovTitle.style.color = '#ff8a80';
+  ovTitle.textContent = title;
+  ovBody.textContent = detail;
+  ovActions.style.display = 'flex';
+  log(`[preflight] ${title}: ${detail}`);
+  document.title = 'ERROR';
+  throw new Error(`${title}: ${detail}`);
+};
+const hideOverlay = () => { overlay.style.display = 'none'; };
+setOverlayStatus('Checking browser support...', 'Verifying WebGPU, SharedArrayBuffer, and storage.');
+if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer === 'undefined') {
+  showOverlayError(
+    'SharedArrayBuffer unavailable',
+    'Cross-origin isolation (COOP/COEP) is required for WebAssembly threads.\nTry reloading the page or opening this site in Chrome, Edge, or Firefox.'
+  );
+}
+if (!navigator.gpu) {
+  showOverlayError(
+    'WebGPU is not supported in this browser',
+    'Please use Chrome 113+, Edge 113+, or Firefox with WebGPU enabled.\nOn macOS, Safari may not support all required WebGPU features — Chrome or Edge is recommended.'
+  );
+}
+const preflightAdapter = await navigator.gpu.requestAdapter().catch(() => null);
+if (!preflightAdapter) {
+  showOverlayError(
+    'No compatible WebGPU GPU adapter found',
+    'Hardware acceleration or WebGPU may be disabled in your browser settings.'
+  );
+}
+if (!navigator.storage?.getDirectory) {
+  showOverlayError(
+    'Origin Private File System (OPFS) unavailable',
+    'Game saves and cached assets require OPFS. Avoid private/incognito mode or enable site storage.'
+  );
+}
+setOverlayStatus('Loading Need for Speed: ProStreet...', 'Downloading and compiling WebAssembly module...');
 if (q.get('fullscreen') === '1') {
   const enterFs = () => { if (!document.fullscreenElement) void canvas.requestFullscreen?.().catch(() => {}); };
   canvas.addEventListener('click', enterFs, { once: true });
@@ -79,6 +145,7 @@ if (resp.body && ct.toLowerCase().includes('application/wasm')) {
   mod = await WebAssembly.compile(buf);
 }
 log(`compiled in ${(performance.now() - t0).toFixed(0)} ms`);
+setOverlayStatus('Starting game engine...', 'Initializing worker threads and virtual filesystem...');
 const saveDir = q.get('save') ?? 'save-play';
 if (q.has('fresh')) {
   const root = await navigator.storage.getDirectory();
@@ -215,7 +282,7 @@ void p.registered(9).then(({ ptr }) => {
 const usePsGpu = q.has('gpu') || env.PROSTREET_GPU === '1';
 let psStatsTimer: ReturnType<typeof setInterval> | null = null;
 if (usePsGpu) {
-  const adapter = await navigator.gpu?.requestAdapter();
+  const adapter = preflightAdapter;
   if (!adapter) {
     log('[gpu] no WebGPU adapter');
   } else {
@@ -257,10 +324,12 @@ if (usePsGpu) {
       const tick = () => {
         pl.pump(16);
         (globalThis as any).prostreetFrames = pl.stats.frames;
+        if (pl.stats.frames > 0) hideOverlay();
         if (pl.hasPending()) schedulePump();
         requestAnimationFrame(tick);
       };
       requestAnimationFrame(tick);
+      hideOverlay();
       psStatsTimer = setInterval(() => {
         log(`[gpu] ${JSON.stringify({ ...pl.stats, notes: pl.stats.notes.length })}`);
       }, 30000);
@@ -277,7 +346,8 @@ if (usePsGpu) {
       gpuBurn: +(q.get('gpuburn') ?? 0), maxInFlight: q.get('inflight') ? +q.get('inflight')! : undefined,
       summaryMs: q.get('summary') ? +q.get('summary')! * 1000 : undefined, pixelated: q.get('pixelated') === '1',
       pixelatedDump: q.get('pixelated') === 'dump', aniso: q.get('aniso') === '1', anisoDump: q.get('aniso') === 'dump' });
-  } catch (x) { log(`renderer: ${x}`); }
+    hideOverlay();
+  } catch (x) { showOverlayError('WebGPU renderer failed to start', String(x)); }
 }
 const rz = /^(\d+(?:\.\d+)?):(\d+)x(\d+)$/.exec(q.get('resizeat') ?? '');
 if (rz) setTimeout(() => {
