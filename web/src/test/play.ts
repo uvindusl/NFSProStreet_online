@@ -127,22 +127,46 @@ document.addEventListener('fullscreenchange', fit);
 const t0 = performance.now();
 const wasmUrl = q.get('wasm') ?? '/game.wasm';
 const resp = await fetch(wasmUrl, { cache: 'no-cache' });
-if (!resp.ok) throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+if (!resp.ok) showOverlayError('Failed to download game', `HTTP ${resp.status} ${resp.statusText} (${wasmUrl})`);
+const totalBytes = Number(resp.headers.get('content-length') ?? 0);
+let loadedBytes = 0;
+let lastDlUi = 0;
+const trackedBody = resp.body?.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+  transform(chunk, controller) {
+    loadedBytes += chunk.byteLength;
+    const now = performance.now();
+    if (now - lastDlUi > 120) {
+      lastDlUi = now;
+      const mb = (loadedBytes / 1048576).toFixed(1);
+      const msg = totalBytes > 0
+        ? `Downloading WebAssembly (${mb} / ${(totalBytes / 1048576).toFixed(1)} MB · ${Math.min(99, Math.round(loadedBytes * 100 / totalBytes))}%)...`
+        : `Downloading WebAssembly (${mb} MB)...`;
+      setOverlayStatus('Loading Need for Speed: ProStreet...', msg);
+    }
+    controller.enqueue(chunk);
+  },
+}));
 let mod: WebAssembly.Module;
 let declaredPages: number | undefined;
 const ct = resp.headers.get('content-type') ?? '';
-if (resp.body && ct.toLowerCase().includes('application/wasm')) {
-  const [s1, s2] = resp.body.tee();
-  const [compiled, pages] = await Promise.all([
-    WebAssembly.compileStreaming(new Response(s1, { status: resp.status, statusText: resp.statusText, headers: resp.headers })),
-    readWasmHeaderPages(s2),
-  ]);
-  mod = compiled;
-  if (pages !== null) declaredPages = pages;
-} else {
-  const buf = new Uint8Array(await resp.arrayBuffer());
-  declaredPages = wasmImportedMemoryPages(buf) ?? undefined;
-  mod = await WebAssembly.compile(buf);
+try {
+  if (trackedBody && ct.toLowerCase().includes('application/wasm')) {
+    const [s1, s2] = trackedBody.tee();
+    const [compiled, pages] = await Promise.all([
+      WebAssembly.compileStreaming(new Response(s1, { status: resp.status, statusText: resp.statusText, headers: resp.headers })),
+      readWasmHeaderPages(s2),
+    ]);
+    mod = compiled;
+    if (pages !== null) declaredPages = pages;
+  } else {
+    const buf = new Uint8Array(await (trackedBody ? new Response(trackedBody) : resp).arrayBuffer());
+    setOverlayStatus('Loading Need for Speed: ProStreet...', 'Compiling WebAssembly module...');
+    declaredPages = wasmImportedMemoryPages(buf) ?? undefined;
+    mod = await WebAssembly.compile(buf);
+  }
+} catch (err) {
+  showOverlayError('Failed to load WebAssembly module', String(err));
+  throw err;
 }
 log(`compiled in ${(performance.now() - t0).toFixed(0)} ms`);
 setOverlayStatus('Starting game engine...', 'Initializing worker threads and virtual filesystem...');
@@ -216,7 +240,20 @@ mainBurn(q, log);
 // Audio: ring registered as host kind 2; first click/key starts AudioContext.
 if (q.get('mute') !== '1') {
   const { attachAudio } = await import('../audio/index');
-  void attachAudio(p, { log }).then(audio => { (globalThis as any).prostreetAudio = () => audio.status(); }).catch(x => log(`audio: ${x}`));
+  void attachAudio(p, { log }).then(audio => {
+    (globalThis as any).prostreetAudio = () => audio.status();
+    const ctx = audio.context;
+    if (ctx && ctx.state !== 'running') {
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.textContent = 'Click to enable audio';
+      pill.style.cssText = 'position:fixed;bottom:14px;left:14px;z-index:25;padding:7px 12px;border-radius:999px;border:1px solid rgba(255,255,255,0.2);background:rgba(10,13,18,0.78);color:#eef2f7;font:600 12px/1.3 system-ui,sans-serif;cursor:pointer;backdrop-filter:blur(6px)';
+      pill.onclick = () => { void audio.resume(); };
+      document.body.append(pill);
+      const sync = () => { if (ctx.state === 'running') { pill.remove(); ctx.removeEventListener('statechange', sync); } };
+      ctx.addEventListener('statechange', sync);
+    }
+  }).catch(x => log(`audio: ${x}`));
 } else {
   log('[audio] muted via launch settings');
 }
@@ -324,6 +361,9 @@ if (usePsGpu) {
   } else {
     const dev = await adapter.requestDevice({
       requiredFeatures: adapter.features.has('texture-compression-bc') ? ['texture-compression-bc'] : [],
+    });
+    void dev.lost.then(info => {
+      showOverlayError('WebGPU device lost', `${info.message || info.reason || 'GPU reset'}\nReload the page to resume.`);
     });
     (globalThis as any).prostreetGpuRefs = { adapter, dev };
     const format = navigator.gpu.getPreferredCanvasFormat();
