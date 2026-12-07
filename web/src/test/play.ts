@@ -187,6 +187,7 @@ if (q.get('script')) { await preload(q.get('script')!, 'autotest-script.txt'); e
 for (const e of q.getAll('env')) env[e.slice(0, e.indexOf('='))] = e.slice(e.indexOf('=') + 1);
 const bench = q.has('bench');
 let loadT0 = 0;
+let lastErr = '';
 let r: Renderer | null = null;
 const p = await startProcess({
   module: mod, pool: +(q.get('pool') ?? 24), poolStart: q.get('poolstart') ? +q.get('poolstart')! : undefined,
@@ -203,6 +204,7 @@ const p = await startProcess({
   onNote: log,
   onLog: (s, fd, tid) => {
     log(`[${tid}${fd === 2 ? '!' : ''}] ${s}`);
+    if (fd === 2 && s.trim()) lastErr = s.trim();
     if (bench && s.includes('tapuntil PC_Loading.fng satisfied')) loadT0 = performance.now();
     if (bench && s.includes(' LOG race_loaded') && loadT0) log(`[bench] race load ${(performance.now() - loadT0).toFixed(0)} ms`);
     if (bench && r && s.includes(' LOG race_loaded')) r.window(true);
@@ -453,4 +455,11 @@ clearInterval(statTimer);
 if (psStatsTimer) clearInterval(psStatsTimer);
 if (r) { await r.flush(); const s = r.stats(); log(`[gpu] final: ${JSON.stringify(s)}`); }
 if (net) log(`NET ${JSON.stringify(net.stats())}`);
-log(`EXIT ${code}`); document.title = 'DONE';
+log(`EXIT ${code}`);
+if (code !== 0) {
+  showOverlayError(
+    `Game exited with code ${code}`,
+    lastErr || 'The game process stopped unexpectedly. Check the browser console for details.'
+  );
+}
+document.title = 'DONE';
