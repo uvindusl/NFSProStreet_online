@@ -254,6 +254,10 @@ export class Player {
   // ---- commands ----
   private w(a: number, i: number) { return this.u32[a / 4 + i]; }
 
+  private lastPipe: GPURenderPipeline | null = null;
+  private lastG1: GPUBindGroup | null = null;
+  private lastVp = '';
+  private lastSc = '';
   private recentRing = new Int32Array(40 * 3);
   private recentN = 0;
   private dynOff: [number, number, number] = [0, 0, 0];
@@ -550,6 +554,7 @@ export class Player {
       depthLoadOp: clear && (clear.flags & 2) ? 'clear' : 'load', depthStoreOp: 'store', depthClearValue: clear?.z ?? 1,
       stencilLoadOp: clear && (clear.flags & 4) ? 'clear' : 'load', stencilStoreOp: 'store', stencilClearValue: clear?.stencil ?? 0 };
     this.pass = enc.beginRenderPass(desc);
+    this.lastPipe = null; this.lastG1 = null; this.lastVp = ''; this.lastSc = '';
     this.passKey = key; this.passTargets = T.cols.filter((c): c is Target => !!c); this.passDepth = T.depth;
     for (const c of T.cols) if (c) { this.inSubmit.add(c.tex); if (c.texId) this.passTexIds.add(c.texId); }
     if (T.depth) { this.inSubmit.add(T.depth.tex); if (T.depth.texId) this.passTexIds.add(T.depth.texId); }
@@ -824,18 +829,23 @@ export class Player {
     const dkOff = ualloc(this.dkU8);
     const p2 = this.pass!;
     void pass;
-    p2.setPipeline(pipe);
+    if (pipe !== this.lastPipe) { p2.setPipeline(pipe); this.lastPipe = pipe; }
     this.dynOff[0] = this.vkOff; this.dynOff[1] = this.pkOff; this.dynOff[2] = dkOff;
     p2.setBindGroup(0, this.g0, this.dynOff);
-    p2.setBindGroup(1, this.g1(PS.samp, VS.vsamp));
+    const bg1 = this.g1(PS.samp, VS.vsamp);
+    if (bg1 !== this.lastG1) { p2.setBindGroup(1, bg1); this.lastG1 = bg1; }
     // viewport and scissor, inside the target as WebGPU requires
     const vx = Math.max(0, Math.min(this.vp[0], T.w - 1)), vy = Math.max(0, Math.min(this.vp[1], T.h - 1));
     const vw = Math.max(1, Math.min(this.vp[2], T.w - vx)), vh = Math.max(1, Math.min(this.vp[3], T.h - vy));
-    p2.setViewport(vx, vy, vw, vh, Math.min(1, Math.max(0, this.vp[4])), Math.min(1, Math.max(0, this.vp[5])));
-    if (R[174]) {
-      const x0 = Math.max(0, Math.min(this.sc[0], T.w)), y0 = Math.max(0, Math.min(this.sc[1], T.h));
-      p2.setScissorRect(x0, y0, Math.max(0, Math.min(this.sc[2], T.w) - x0), Math.max(0, Math.min(this.sc[3], T.h) - y0));
-    } else p2.setScissorRect(0, 0, T.w, T.h);
+    const zmin = Math.min(1, Math.max(0, this.vp[4])), zmax = Math.min(1, Math.max(0, this.vp[5]));
+    const vpKey = `${vx},${vy},${vw},${vh},${zmin},${zmax}`;
+    if (vpKey !== this.lastVp) { p2.setViewport(vx, vy, vw, vh, zmin, zmax); this.lastVp = vpKey; }
+    const sx = R[174] ? Math.max(0, Math.min(this.sc[0], T.w)) : 0;
+    const sy = R[174] ? Math.max(0, Math.min(this.sc[1], T.h)) : 0;
+    const sw = R[174] ? Math.max(0, Math.min(this.sc[2], T.w) - sx) : T.w;
+    const sh = R[174] ? Math.max(0, Math.min(this.sc[3], T.h) - sy) : T.h;
+    const scKey = `${sx},${sy},${sw},${sh}`;
+    if (scKey !== this.lastSc) { p2.setScissorRect(sx, sy, sw, sh); this.lastSc = scKey; }
     if (stencilOn) p2.setStencilReference(R[57] & 0xFF);
     if (blendS) p2.setBlendConstant({ r: (R[193] >>> 16 & 255) / 255, g: (R[193] >>> 8 & 255) / 255, b: (R[193] & 255) / 255, a: (R[193] >>> 24) / 255 });
     // vertex buffers

@@ -1076,10 +1076,14 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
         break;
     }
     case 62: r = 1; break;                                    /* IsParameterUsed */
-    case 63:                                                  /* Begin(*passes, flags) */
-        OUT32(A(1), fx->ntechs ? fx->techs[fx->cur_tech].npasses : 0);
+    case 63: {                                                /* Begin(*passes, flags) */
+        const char *tn = fx->ntechs ? fx->techs[fx->cur_tech].name : NULL;
+        uint32_t np = fx->ntechs ? fx->techs[fx->cur_tech].npasses : 0;
+        if (tn && (!strcasecmp(tn, "motionblur") || !strcasecmp(tn, "DownScale2x2ForMotionBlur"))) np = 0;
+        OUT32(A(1), np);
         fx->cur_pass = -1;
         break;
+    }
     case 64:                                                  /* BeginPass(index) */
         if (fx->ntechs && A(1) < fx->techs[fx->cur_tech].npasses) {
             fx->cur_pass = (int)A(1);
