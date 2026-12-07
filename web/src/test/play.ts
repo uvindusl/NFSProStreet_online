@@ -390,19 +390,21 @@ if (usePsGpu) {
         });
       };
       let pumpScheduled = false;
+      const pumpCh = new MessageChannel();
+      pumpCh.port1.onmessage = () => {
+        pumpScheduled = false;
+        pl.pump(32);
+        (globalThis as any).prostreetFrames = pl.stats.frames;
+        if (pl.hasPending()) schedulePump();
+      };
       const schedulePump = () => {
         if (pumpScheduled) return;
         pumpScheduled = true;
-        setTimeout(() => {
-          pumpScheduled = false;
-          pl.pump(16);
-          (globalThis as any).prostreetFrames = pl.stats.frames;
-          if (pl.hasPending()) schedulePump();
-        }, 0);
+        pumpCh.port2.postMessage(null);
       };
       pl.onWorkDone = () => { if (pl.hasPending()) schedulePump(); };
       const tick = () => {
-        pl.pump(16);
+        pl.pump(32);
         (globalThis as any).prostreetFrames = pl.stats.frames;
         if (pl.stats.frames > 0) hideOverlay();
         if (pl.hasPending()) schedulePump();
