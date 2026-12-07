@@ -3,24 +3,21 @@ name: OpenCode Code Review
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    # Only trigger for PRs targeting main or development branches
-    # Filter out feature/bugfix branches and other target branches
     branches:
       - main
       - development
-    # Only trigger for repository members/collaborators, not fork contributors
-    # This prevents issues with fork PRs where GITHUB_TOKEN has limited permissions
-    if: github.event.pull_request.author_association != 'FIRST_TIME_CONTRIBUTOR' && github.event.pull_request.author_association != 'CONTRIBUTOR'
-  pull_request_review_comment:
-    types: [created]
 
 permissions:
   contents: read
-  pull-requests: read
+  pull-requests: write
   issues: write
 
 jobs:
   code-review:
+    # Skip fork PRs and first-time/external contributors (GITHUB_TOKEN is read-only for forks).
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.author_association != 'FIRST_TIME_CONTRIBUTOR'
     runs-on: ubuntu-latest
     name: OpenCode PR Review
 
@@ -30,28 +27,65 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Run OpenCode code review
-        uses: anomalyco/opencode/github@latest
+      - name: Install opencode
+        run: curl -fsSL https://opencode.ai/install | bash
+
+      - name: Add opencode to PATH
+        run: echo "$HOME/.opencode/bin" >> $GITHUB_PATH
+
+      - name: Run code review
+        id: review
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          model: opencode/big-pickle
-          agent: primary-operator
-          prompt: |
-            Review this pull request thoroughly and provide:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
 
-            1. **Code Quality Assessment**: Check for code smells, anti-patterns, and maintainability issues
-            2. **Bug Detection**: Look for potential bugs, edge cases not handled, and logical errors
-            3. **Security Review**: Identify any security vulnerabilities
-            4. **Style Issues**: Check for formatting, naming conventions, and style guide violations
-            5. **Merge Decision**: Based on the analysis, state whether this PR is safe to merge or not
-            6. **Specific Errors**: List any errors found in the code
+          DIFF=$(git diff --unified=5 "$BASE_SHA" "$HEAD_SHA" -- . ':!*.lock' ':!package-lock.json' ':!pnpm-lock.yaml' ':!yarn.lock' | head -c 120000)
 
-            Format your response with clear sections. Be thorough but concise. Focus on actual code issues, not just general comments.
+          PROMPT_FILE=$(mktemp)
+          {
+            printf '%s\n' "Review this pull request diff thoroughly and provide:"
+            printf '\n'
+            printf '%s\n' "1. **Code Quality Assessment**: Check for code smells, anti-patterns, and maintainability issues"
+            printf '%s\n' "2. **Bug Detection**: Look for potential bugs, edge cases not handled, and logical errors"
+            printf '%s\n' "3. **Security Review**: Identify any security vulnerabilities"
+            printf '%s\n' "4. **Style Issues**: Check for formatting, naming conventions, and style guide violations"
+            printf '%s\n' "5. **Merge Decision**: Based on the analysis, state whether this PR is safe to merge or not"
+            printf '%s\n' "6. **Specific Errors**: List any errors found in the code"
+            printf '\n'
+            printf '%s\n' "Format your response with clear sections. Be thorough but concise. Focus on actual code issues, not just general comments."
+            printf '\n'
+            printf 'Pull request title: %s\n' "$PR_TITLE"
+            printf 'Pull request description: %s\n' "$PR_BODY"
+            printf '\n'
+            printf '%s\n' "Diff:"
+            printf '%s\n' "$DIFF"
+          } > "$PROMPT_FILE"
 
-            Pull request title: ${{ github.event.pull_request.title }}
-            Pull request description: ${{ github.event.pull_request.body }}
+          REVIEW_OUTPUT=$(mktemp)
+          if opencode run --model opencode/big-pickle "$(cat "$PROMPT_FILE")" > "$REVIEW_OUTPUT" 2>&1; then
+            echo "review_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "review_ok=false" >> "$GITHUB_OUTPUT"
+            echo "OpenCode review command failed; posting captured output for debugging." >> "$REVIEW_OUTPUT"
+          fi
 
-            Review all changed files and provide detailed feedback.
-          use_github_token: true
+          {
+            echo "## OpenCode Review"
+            echo
+            cat "$REVIEW_OUTPUT"
+          } > /tmp/review_comment.md
+
+      - name: Post review comment
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ ! -f /tmp/review_comment.md ]; then
+            echo "No review comment generated." > /tmp/review_comment.md
+          fi
+          gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body-file /tmp/review_comment.md
