@@ -28,7 +28,9 @@ jobs:
           fetch-depth: 0
 
       - name: Install opencode
-        run: curl -fsSL https://opencode.ai/install | bash
+        # OpenCode 2 CLI is required for `run --format json`. The v1 installer
+        # serves a legacy build that does not understand those flags.
+        run: curl -fsSL https://opencode.ai/v2/install | bash -s -- --version 2.4.5
 
       - name: Add opencode to PATH
         run: echo "$HOME/.opencode/bin" >> $GITHUB_PATH
