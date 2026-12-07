@@ -2181,6 +2181,7 @@ int win32_call(CPU *c, uint32_t idx) {
          * an unterminated "game/" and overruns the caller's buffer. */
         char dir[512], cwd[400];
         if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "/tmp");
+        if (strcmp(cwd, "/") == 0) cwd[0] = '\0';
         snprintf(dir, sizeof dir, "C:%s\\savedata", cwd);
         for (char *q = dir; *q; q++) if (*q == '/') *q = '\\';
         size_t dl = strlen(dir);

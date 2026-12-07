@@ -3009,7 +3009,7 @@
           const base = clean.split("/").filter(Boolean).pop() || "";
           if (!base) return "";
           if (base === "registry.txt" || base === "autotest-script.txt") return base;
-          return "NFS ProStreet/" + base;
+          return "NFS ProStreet/" + base + "/" + base;
         }
 
         async function refreshSaves() {
