@@ -2989,11 +2989,42 @@
           return n + " B";
         }
 
+        function normalizeSavePath(p) {
+          const clean = String(p || "").replace(/\\/g, "/").replace(/^\/+/, "");
+          if (!clean) return "";
+          const idx = clean.indexOf("NFS ProStreet/");
+          let rest = idx >= 0 ? clean.slice(idx + "NFS ProStreet/".length) : clean;
+          rest = rest.replace(/^\/+/, "");
+          if (!rest) return "";
+          if (idx < 0 && (rest === "registry.txt" || rest === "autotest-script.txt")) return rest;
+          if (rest.includes("/")) return "NFS ProStreet/" + rest;
+          return "NFS ProStreet/" + rest + "/" + rest;
+        }
+
         async function refreshSaves() {
           if (!savesListEl) return;
           try {
             const dir = await getSaveDir(false);
-            const entries = await walkSaveDir(dir);
+            let entries = await walkSaveDir(dir);
+            let migrated = false;
+            for (const entry of entries) {
+              const isRootFlat =
+                !entry.path.includes("/") &&
+                entry.name !== "registry.txt" &&
+                entry.name !== "autotest-script.txt";
+              const isOneLevelPsFlat = entry.path === "NFS ProStreet/" + entry.name;
+              if (isRootFlat || isOneLevelPsFlat) {
+                const bytes = await (await entry.handle.getFile()).arrayBuffer();
+                await entry.parent.removeEntry(entry.name);
+                await writeNestedFile(
+                  dir,
+                  "NFS ProStreet/" + entry.name + "/" + entry.name,
+                  bytes,
+                );
+                migrated = true;
+              }
+            }
+            if (migrated) entries = await walkSaveDir(dir);
             entries.sort((a, b) => a.path.localeCompare(b.path));
             if (playStatSaves)
               playStatSaves.textContent = String(entries.length);
@@ -3061,7 +3092,7 @@
                       const bin = Uint8Array.from(atob(item.base64), (c) =>
                         c.charCodeAt(0),
                       );
-                      await writeNestedFile(dir, item.name, bin);
+                      await writeNestedFile(dir, normalizeSavePath(item.name), bin);
                       imported++;
                     }
                     continue;
@@ -3074,13 +3105,12 @@
                 if (idx >= 0) rel = rel.slice(idx);
                 else {
                   const parts = rel.split("/").filter(Boolean);
-                  rel = parts.length > 1 ? parts.slice(1).join("/") : f.name;
+                  rel = normalizeSavePath(
+                    parts.length > 1 ? parts.slice(1).join("/") : f.name,
+                  );
                 }
               } else {
-                rel =
-                  f.name === "registry.txt" || f.name === "autotest-script.txt"
-                    ? f.name
-                    : "NFS ProStreet/" + f.name;
+                rel = normalizeSavePath(f.name);
               }
               await writeNestedFile(dir, rel, await f.arrayBuffer());
               imported++;
