@@ -1080,8 +1080,7 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
     case 63: {                                                /* Begin(*passes, flags) */
         const char *tn = fx->ntechs ? fx->techs[fx->cur_tech].name : NULL;
         uint32_t np = fx->ntechs ? fx->techs[fx->cur_tech].npasses : 0;
-        if (tn && (!strcasecmp(tn, "motionblur") || !strcasecmp(tn, "DownScale2x2ForMotionBlur")
-                   || !strcasecmp(tn, "composite_blur") || !strcasecmp(tn, "TwoPassBlur"))) np = 0;
+        if (tn && (!strcasecmp(tn, "motionblur") || !strcasecmp(tn, "DownScale2x2ForMotionBlur"))) np = 0;
         OUT32(A(1), np);
         fx->cur_pass = -1;
         break;

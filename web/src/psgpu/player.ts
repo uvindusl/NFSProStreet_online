@@ -217,7 +217,7 @@ export class Player {
   onWorkDone: (() => void) | null = null;
 
   hasPending(): boolean {
-    if (this.inFlight >= 2) return false;
+    if (this.inFlight >= 3) return false;
     this.views8();
     return (Atomics.load(this.i32, this.ctl / 4 + 5) >>> 0) !== this.tail;
   }
@@ -225,7 +225,7 @@ export class Player {
   /** Replays what the game has written, for at most `budget` ms; returns the frames presented. */
   pump(budget = 16): number {
     this.views8();
-    if (this.inFlight >= 2) return 0;
+    if (this.inFlight >= 3) return 0;
     const t0 = performance.now(), c4 = this.ctl / 4;
     let frames = 0;
     for (;;) {
@@ -240,7 +240,7 @@ export class Player {
         this.tail = (this.tail + 8 + len) >>> 0;
         if (op === Op.FRAME || ++n >= 256) break;
       }
-      if (this.inFlight >= 2) {
+      if (this.inFlight >= 3) {
         Atomics.store(this.i32, c4 + 6, this.tail | 0); Atomics.notify(this.i32, c4 + 6);
         break;
       }
@@ -292,7 +292,7 @@ export class Player {
       case Op.SHADER: this.defShader(a); break;
       case Op.FREE: this.free(w(0)); break;
       case Op.RS: if (w(0) < 256) this.rs[w(0)] = w(1); break;
-      case Op.SS: if (w(0) < 20 && w(1) < 14) this.ss[w(0)][w(1)] = w(2); break;
+      case Op.SS: if (w(0) < 20 && w(1) < 14) { this.ss[w(0)][w(1)] = w(2); this.ssKeys[w(0)] = ''; } break;
       case Op.TEXTURE: if (w(0) < 20) this.tex[w(0)] = w(1); break;
       case Op.VS: this.vs = w(0); break;
       case Op.PS: this.ps = w(0); break;
@@ -678,9 +678,6 @@ export class Player {
       const lin = (f: number) => f >= 2 ? 'linear' : 'nearest';
       const desc: GPUSamplerDescriptor = { addressModeU: ADDR[u] ?? 'repeat', addressModeV: ADDR[v] ?? 'repeat', addressModeW: ADDR[ww] ?? 'repeat',
         magFilter: lin(mag), minFilter: lin(min), mipmapFilter: mip >= 2 ? 'linear' : 'nearest', lodMaxClamp: mip === 0 ? 0 : 32 };
-      if (mag >= 2 && min >= 2 && mip >= 2 && (min === 3 || mag === 3)) {
-        desc.maxAnisotropy = aniso > 1 ? Math.min(8, aniso) : 4;
-      }
       s = this.dev.createSampler(desc);
     }
     this.samplers.set(key, s);
@@ -923,6 +920,12 @@ export class Player {
   private samplerKey(S: Uint32Array): string {
     return `${S[1]},${S[2]},${S[3]},${S[5]},${S[6]},${S[7]},${S[10]}`;
   }
+  private ssKeys: string[] = Array.from({ length: 20 }, () => '');
+  private ssKey(idx: number): string {
+    let k = this.ssKeys[idx];
+    if (!k) { k = this.samplerKey(this.ss[idx]); this.ssKeys[idx] = k; }
+    return k;
+  }
   private g1(samp: number, vsamp: number): GPUBindGroup {
     if (!this.dummyViews.length)
       this.dummyViews = [this.white.createView(), this.white.createView(), this.whiteCube.createView({ dimension: 'cube' }), this.vol.createView({ dimension: '3d' })];
@@ -931,18 +934,16 @@ export class Player {
       const d = (samp >>> (2 * s)) & 3;
       if (!d) continue;
       const t = this.texs.get(this.tex[s]);
-      const S = this.ss[s];
       const tid = (t && t.dim === d && !this.passTexIds.has(t.id) && !t.format.startsWith('depth')) ? (this.inSubmit.add(t.gpu), t.id) : -d;
-      key += `|${tid}:${S[1]},${S[2]},${S[3]},${S[5]},${S[6]},${S[7]},${S[10]}`;
+      key += `|${tid}:${this.ssKey(s)}`;
     }
     if (vsamp) {
       for (let s = 0; s < 4; s++) {
         const d = (vsamp >>> (2 * s)) & 3;
         if (!d) continue;
         const t = this.texs.get(this.tex[16 + s]);
-        const S = this.ss[16 + s];
         const tid = (t && t.dim === d && !this.passTexIds.has(t.id) && !t.format.startsWith('depth')) ? (this.inSubmit.add(t.gpu), t.id) : -d;
-        key += `|${tid}:${S[1]},${S[2]},${S[3]},${S[5]},${S[6]},${S[7]},${S[10]}`;
+        key += `|${tid}:${this.ssKey(16 + s)}`;
       }
     }
     let bg = this.g1s.get(key);
@@ -958,7 +959,7 @@ export class Player {
         if (!d) continue;
         const t = this.texs.get(this.tex[s0 + s]);
         const view = (t && t.dim === d && !this.passTexIds.has(t.id) && !t.format.startsWith('depth')) ? t.view : this.dummyViews[d];
-        const sk = this.samplerKey(this.ss[s0 + s]);
+        const sk = this.ssKey(s0 + s);
         entries.push({ binding: base + 2 * s, resource: view });
         entries.push({ binding: base + 2 * s + 1, resource: this.sampler(sk) });
       }
@@ -984,7 +985,7 @@ export class Player {
     this.inFlight++;
     void this.dev.queue.onSubmittedWorkDone().then(() => {
       this.inFlight--;
-      if (this.inFlight < 2) this.onWorkDone?.();
+      if (this.inFlight < 3) this.onWorkDone?.();
     });
     this.stats.frames++;
     const c4 = this.ctl / 4;

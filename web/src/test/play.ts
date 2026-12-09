@@ -393,7 +393,7 @@ if (usePsGpu) {
       const pumpCh = new MessageChannel();
       pumpCh.port1.onmessage = () => {
         pumpScheduled = false;
-        pl.pump(32);
+        pl.pump(12);
         (globalThis as any).prostreetFrames = pl.stats.frames;
         if (pl.hasPending()) schedulePump();
       };
@@ -404,7 +404,7 @@ if (usePsGpu) {
       };
       pl.onWorkDone = () => { if (pl.hasPending()) schedulePump(); };
       const tick = () => {
-        pl.pump(32);
+        pl.pump(12);
         (globalThis as any).prostreetFrames = pl.stats.frames;
         if (pl.stats.frames > 0) hideOverlay();
         if (pl.hasPending()) schedulePump();
