@@ -256,8 +256,11 @@ export class Player {
 
   private lastPipe: GPURenderPipeline | null = null;
   private lastG1: GPUBindGroup | null = null;
-  private lastVp = '';
-  private lastSc = '';
+  private lastVx = -1; private lastVy = -1; private lastVw = -1; private lastVh = -1;
+  private lastZmin = -1; private lastZmax = -1;
+  private lastSx = -1; private lastSy = -1; private lastSw = -1; private lastSh = -1;
+  private lastRt0 = -1; private lastRt1 = -1; private lastRt2 = -1; private lastRt3 = -1; private lastDs = -1;
+  private lastTargets: { cols: (Target | null)[]; depth: Target | null; w: number; h: number } | null = null;
   private recentRing = new Int32Array(40 * 3);
   private recentN = 0;
   private dynOff: [number, number, number] = [0, 0, 0];
@@ -497,7 +500,7 @@ export class Player {
     if (!this.enc) this.enc = this.dev.createCommandEncoder();
     return this.enc;
   }
-  private endPass() { if (this.pass) { this.pass.end(); this.pass = null; this.passKey = ''; this.passTexIds.clear(); } }
+  private endPass() { if (this.pass) { this.pass.end(); this.pass = null; this.passKey = ''; this.lastTargets = null; this.lastRt0 = -1; this.passTexIds.clear(); } }
   private submit() {
     this.endPass();
     if (!this.enc) { this.inSubmit.clear(); return; }
@@ -540,10 +543,17 @@ export class Player {
   }
 
   private beginPass(clear?: { flags: number; color: GPUColor; z: number; stencil: number }) {
+    const rt0 = this.rt[0] || this.bb;
+    if (this.pass && !clear && this.lastTargets && rt0 === this.lastRt0 && this.rt[1] === this.lastRt1 && this.rt[2] === this.lastRt2 && this.rt[3] === this.lastRt3 && this.ds === this.lastDs) {
+      return this.lastTargets;
+    }
     const T = this.targets();
     if (!T) return null;
     const key = T.cols.map(c => c?.key ?? '-').join(',') + '|' + (T.depth?.key ?? '-');
-    if (this.pass && this.passKey === key && !clear) return T;
+    if (this.pass && this.passKey === key && !clear) {
+      this.lastTargets = T; this.lastRt0 = rt0; this.lastRt1 = this.rt[1]; this.lastRt2 = this.rt[2]; this.lastRt3 = this.rt[3]; this.lastDs = this.ds;
+      return T;
+    }
     this.endPass();
     const enc = this.encoder();
     const cc = (c: Target | null): GPURenderPassColorAttachment | null => c ? {
@@ -554,8 +564,9 @@ export class Player {
       depthLoadOp: clear && (clear.flags & 2) ? 'clear' : 'load', depthStoreOp: 'store', depthClearValue: clear?.z ?? 1,
       stencilLoadOp: clear && (clear.flags & 4) ? 'clear' : 'load', stencilStoreOp: 'store', stencilClearValue: clear?.stencil ?? 0 };
     this.pass = enc.beginRenderPass(desc);
-    this.lastPipe = null; this.lastG1 = null; this.lastVp = ''; this.lastSc = '';
+    this.lastPipe = null; this.lastG1 = null; this.lastVx = -1; this.lastSx = -1;
     this.passKey = key; this.passTargets = T.cols.filter((c): c is Target => !!c); this.passDepth = T.depth;
+    this.lastTargets = T; this.lastRt0 = rt0; this.lastRt1 = this.rt[1]; this.lastRt2 = this.rt[2]; this.lastRt3 = this.rt[3]; this.lastDs = this.ds;
     for (const c of T.cols) if (c) { this.inSubmit.add(c.tex); if (c.texId) this.passTexIds.add(c.texId); }
     if (T.depth) { this.inSubmit.add(T.depth.tex); if (T.depth.texId) this.passTexIds.add(T.depth.texId); }
     this.stats.passes++;
@@ -667,8 +678,8 @@ export class Player {
       const lin = (f: number) => f >= 2 ? 'linear' : 'nearest';
       const desc: GPUSamplerDescriptor = { addressModeU: ADDR[u] ?? 'repeat', addressModeV: ADDR[v] ?? 'repeat', addressModeW: ADDR[ww] ?? 'repeat',
         magFilter: lin(mag), minFilter: lin(min), mipmapFilter: mip >= 2 ? 'linear' : 'nearest', lodMaxClamp: mip === 0 ? 0 : 32 };
-      if (mag >= 2 && min >= 2 && mip >= 2) {
-        desc.maxAnisotropy = (min === 3 || mag === 3) && aniso > 1 ? Math.min(16, aniso) : 4;
+      if (mag >= 2 && min >= 2 && mip >= 2 && (min === 3 || mag === 3)) {
+        desc.maxAnisotropy = aniso > 1 ? Math.min(8, aniso) : 4;
       }
       s = this.dev.createSampler(desc);
     }
@@ -838,14 +849,18 @@ export class Player {
     const vx = Math.max(0, Math.min(this.vp[0], T.w - 1)), vy = Math.max(0, Math.min(this.vp[1], T.h - 1));
     const vw = Math.max(1, Math.min(this.vp[2], T.w - vx)), vh = Math.max(1, Math.min(this.vp[3], T.h - vy));
     const zmin = Math.min(1, Math.max(0, this.vp[4])), zmax = Math.min(1, Math.max(0, this.vp[5]));
-    const vpKey = `${vx},${vy},${vw},${vh},${zmin},${zmax}`;
-    if (vpKey !== this.lastVp) { p2.setViewport(vx, vy, vw, vh, zmin, zmax); this.lastVp = vpKey; }
+    if (vx !== this.lastVx || vy !== this.lastVy || vw !== this.lastVw || vh !== this.lastVh || zmin !== this.lastZmin || zmax !== this.lastZmax) {
+      p2.setViewport(vx, vy, vw, vh, zmin, zmax);
+      this.lastVx = vx; this.lastVy = vy; this.lastVw = vw; this.lastVh = vh; this.lastZmin = zmin; this.lastZmax = zmax;
+    }
     const sx = R[174] ? Math.max(0, Math.min(this.sc[0], T.w)) : 0;
     const sy = R[174] ? Math.max(0, Math.min(this.sc[1], T.h)) : 0;
     const sw = R[174] ? Math.max(0, Math.min(this.sc[2], T.w) - sx) : T.w;
     const sh = R[174] ? Math.max(0, Math.min(this.sc[3], T.h) - sy) : T.h;
-    const scKey = `${sx},${sy},${sw},${sh}`;
-    if (scKey !== this.lastSc) { p2.setScissorRect(sx, sy, sw, sh); this.lastSc = scKey; }
+    if (sx !== this.lastSx || sy !== this.lastSy || sw !== this.lastSw || sh !== this.lastSh) {
+      p2.setScissorRect(sx, sy, sw, sh);
+      this.lastSx = sx; this.lastSy = sy; this.lastSw = sw; this.lastSh = sh;
+    }
     if (stencilOn) p2.setStencilReference(R[57] & 0xFF);
     if (blendS) p2.setBlendConstant({ r: (R[193] >>> 16 & 255) / 255, g: (R[193] >>> 8 & 255) / 255, b: (R[193] & 255) / 255, a: (R[193] >>> 24) / 255 });
     // vertex buffers
