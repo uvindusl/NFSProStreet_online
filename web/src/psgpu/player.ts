@@ -227,7 +227,7 @@ export class Player {
   onWorkDone: (() => void) | null = null;
 
   hasPending(): boolean {
-    if (this.inFlight >= 2) return false;
+    if (this.inFlight >= 3) return false;
     this.views8();
     return (Atomics.load(this.i32, this.ctl / 4 + 5) >>> 0) !== this.tail;
   }
@@ -252,7 +252,7 @@ export class Player {
     this.stats.ahead = gf - gd;
     this.stats.aheadSamples++;
     if (gf - gd >= 2) this.stats.ahead2++;
-    if (this.inFlight >= 2) return 0;
+    if (this.inFlight >= 3) return 0;
     let frames = 0;
     for (;;) {
       const head = Atomics.load(this.i32, c4 + 5) >>> 0;
@@ -266,7 +266,7 @@ export class Player {
         this.tail = (this.tail + 8 + len) >>> 0;
         if (op === Op.FRAME || ++n >= 256) break;
       }
-      if (this.inFlight >= 2) {
+      if (this.inFlight >= 3) {
         Atomics.store(this.i32, c4 + 6, this.tail | 0); Atomics.notify(this.i32, c4 + 6);
         break;
       }
@@ -280,6 +280,13 @@ export class Player {
   // ---- commands ----
   private w(a: number, i: number) { return this.u32[a / 4 + i]; }
 
+  private lastPipe: GPURenderPipeline | null = null;
+  private lastG1: GPUBindGroup | null = null;
+  private lastVx = -1; private lastVy = -1; private lastVw = -1; private lastVh = -1;
+  private lastZmin = -1; private lastZmax = -1;
+  private lastSx = -1; private lastSy = -1; private lastSw = -1; private lastSh = -1;
+  private lastRt0 = -1; private lastRt1 = -1; private lastRt2 = -1; private lastRt3 = -1; private lastDs = -1;
+  private lastTargets: { cols: (Target | null)[]; depth: Target | null; w: number; h: number } | null = null;
   private recentRing = new Int32Array(40 * 3);
   private recentN = 0;
   private dynOff: [number, number, number] = [0, 0, 0];
@@ -311,7 +318,7 @@ export class Player {
       case Op.SHADER: this.defShader(a); break;
       case Op.FREE: this.free(w(0)); break;
       case Op.RS: if (w(0) < 256) this.rs[w(0)] = w(1); break;
-      case Op.SS: if (w(0) < 20 && w(1) < 14) this.ss[w(0)][w(1)] = w(2); break;
+      case Op.SS: if (w(0) < 20 && w(1) < 14) { this.ss[w(0)][w(1)] = w(2); this.ssKeys[w(0)] = ''; } break;
       case Op.TEXTURE: if (w(0) < 20) this.tex[w(0)] = w(1); break;
       case Op.VS: this.vs = w(0); break;
       case Op.PS: this.ps = w(0); break;
@@ -537,7 +544,7 @@ export class Player {
     if (!this.enc) this.enc = this.dev.createCommandEncoder();
     return this.enc;
   }
-  private endPass() { if (this.pass) { this.pass.end(); this.pass = null; this.passKey = ''; this.passTexIds.clear(); } }
+  private endPass() { if (this.pass) { this.pass.end(); this.pass = null; this.passKey = ''; this.lastTargets = null; this.lastRt0 = -1; this.passTexIds.clear(); } }
   private submit() {
     this.endPass();
     if (!this.enc) { this.inSubmit.clear(); return; }
@@ -580,10 +587,17 @@ export class Player {
   }
 
   private beginPass(clear?: { flags: number; color: GPUColor; z: number; stencil: number }) {
+    const rt0 = this.rt[0] || this.bb;
+    if (this.pass && !clear && this.lastTargets && rt0 === this.lastRt0 && this.rt[1] === this.lastRt1 && this.rt[2] === this.lastRt2 && this.rt[3] === this.lastRt3 && this.ds === this.lastDs) {
+      return this.lastTargets;
+    }
     const T = this.targets();
     if (!T) return null;
     const key = T.cols.map(c => c?.key ?? '-').join(',') + '|' + (T.depth?.key ?? '-');
-    if (this.pass && this.passKey === key && !clear) return T;
+    if (this.pass && this.passKey === key && !clear) {
+      this.lastTargets = T; this.lastRt0 = rt0; this.lastRt1 = this.rt[1]; this.lastRt2 = this.rt[2]; this.lastRt3 = this.rt[3]; this.lastDs = this.ds;
+      return T;
+    }
     this.endPass();
     const enc = this.encoder();
     const cc = (c: Target | null): GPURenderPassColorAttachment | null => c ? {
@@ -594,7 +608,9 @@ export class Player {
       depthLoadOp: clear && (clear.flags & 2) ? 'clear' : 'load', depthStoreOp: 'store', depthClearValue: clear?.z ?? 1,
       stencilLoadOp: clear && (clear.flags & 4) ? 'clear' : 'load', stencilStoreOp: 'store', stencilClearValue: clear?.stencil ?? 0 };
     this.pass = enc.beginRenderPass(desc);
+    this.lastPipe = null; this.lastG1 = null; this.lastVx = -1; this.lastSx = -1;
     this.passKey = key; this.passTargets = T.cols.filter((c): c is Target => !!c); this.passDepth = T.depth;
+    this.lastTargets = T; this.lastRt0 = rt0; this.lastRt1 = this.rt[1]; this.lastRt2 = this.rt[2]; this.lastRt3 = this.rt[3]; this.lastDs = this.ds;
     for (const c of T.cols) if (c) { this.inSubmit.add(c.tex); if (c.texId) this.passTexIds.add(c.texId); }
     if (T.depth) { this.inSubmit.add(T.depth.tex); if (T.depth.texId) this.passTexIds.add(T.depth.texId); }
     this.stats.passes++;
@@ -708,7 +724,6 @@ export class Player {
       const lin = (f: number) => f >= 2 ? 'linear' : 'nearest';
       const desc: GPUSamplerDescriptor = { addressModeU: ADDR[u] ?? 'repeat', addressModeV: ADDR[v] ?? 'repeat', addressModeW: ADDR[ww] ?? 'repeat',
         magFilter: lin(mag), minFilter: lin(min), mipmapFilter: mip >= 2 ? 'linear' : 'nearest', lodMaxClamp: mip === 0 ? 0 : 32 };
-      if (mag >= 2 && min >= 2 && mip >= 2 && (min === 3 || mag === 3) && aniso > 1) desc.maxAnisotropy = Math.min(16, aniso);
       s = this.dev.createSampler(desc);
     }
     this.samplers.set(key, s);
@@ -870,18 +885,27 @@ export class Player {
     const dkOff = ualloc(this.dkU8);
     const p2 = this.pass!;
     void pass;
-    p2.setPipeline(pipe);
+    if (pipe !== this.lastPipe) { p2.setPipeline(pipe); this.lastPipe = pipe; }
     this.dynOff[0] = this.vkOff; this.dynOff[1] = this.pkOff; this.dynOff[2] = dkOff;
     p2.setBindGroup(0, this.g0, this.dynOff);
-    p2.setBindGroup(1, this.g1(PS.samp, VS.vsamp));
+    const bg1 = this.g1(PS.samp, VS.vsamp);
+    if (bg1 !== this.lastG1) { p2.setBindGroup(1, bg1); this.lastG1 = bg1; }
     // viewport and scissor, inside the target as WebGPU requires
     const vx = Math.max(0, Math.min(this.vp[0], T.w - 1)), vy = Math.max(0, Math.min(this.vp[1], T.h - 1));
     const vw = Math.max(1, Math.min(this.vp[2], T.w - vx)), vh = Math.max(1, Math.min(this.vp[3], T.h - vy));
-    p2.setViewport(vx, vy, vw, vh, Math.min(1, Math.max(0, this.vp[4])), Math.min(1, Math.max(0, this.vp[5])));
-    if (R[174]) {
-      const x0 = Math.max(0, Math.min(this.sc[0], T.w)), y0 = Math.max(0, Math.min(this.sc[1], T.h));
-      p2.setScissorRect(x0, y0, Math.max(0, Math.min(this.sc[2], T.w) - x0), Math.max(0, Math.min(this.sc[3], T.h) - y0));
-    } else p2.setScissorRect(0, 0, T.w, T.h);
+    const zmin = Math.min(1, Math.max(0, this.vp[4])), zmax = Math.min(1, Math.max(0, this.vp[5]));
+    if (vx !== this.lastVx || vy !== this.lastVy || vw !== this.lastVw || vh !== this.lastVh || zmin !== this.lastZmin || zmax !== this.lastZmax) {
+      p2.setViewport(vx, vy, vw, vh, zmin, zmax);
+      this.lastVx = vx; this.lastVy = vy; this.lastVw = vw; this.lastVh = vh; this.lastZmin = zmin; this.lastZmax = zmax;
+    }
+    const sx = R[174] ? Math.max(0, Math.min(this.sc[0], T.w)) : 0;
+    const sy = R[174] ? Math.max(0, Math.min(this.sc[1], T.h)) : 0;
+    const sw = R[174] ? Math.max(0, Math.min(this.sc[2], T.w) - sx) : T.w;
+    const sh = R[174] ? Math.max(0, Math.min(this.sc[3], T.h) - sy) : T.h;
+    if (sx !== this.lastSx || sy !== this.lastSy || sw !== this.lastSw || sh !== this.lastSh) {
+      p2.setScissorRect(sx, sy, sw, sh);
+      this.lastSx = sx; this.lastSy = sy; this.lastSw = sw; this.lastSh = sh;
+    }
     if (stencilOn) p2.setStencilReference(R[57] & 0xFF);
     if (blendS) p2.setBlendConstant({ r: (R[193] >>> 16 & 255) / 255, g: (R[193] >>> 8 & 255) / 255, b: (R[193] & 255) / 255, a: (R[193] >>> 24) / 255 });
     // vertex buffers
@@ -944,6 +968,12 @@ export class Player {
   private samplerKey(S: Uint32Array): string {
     return `${S[1]},${S[2]},${S[3]},${S[5]},${S[6]},${S[7]},${S[10]}`;
   }
+  private ssKeys: string[] = Array.from({ length: 20 }, () => '');
+  private ssKey(idx: number): string {
+    let k = this.ssKeys[idx];
+    if (!k) { k = this.samplerKey(this.ss[idx]); this.ssKeys[idx] = k; }
+    return k;
+  }
   private g1(samp: number, vsamp: number): GPUBindGroup {
     if (!this.dummyViews.length)
       this.dummyViews = [this.white.createView(), this.white.createView(), this.whiteCube.createView({ dimension: 'cube' }), this.vol.createView({ dimension: '3d' })];
@@ -952,18 +982,16 @@ export class Player {
       const d = (samp >>> (2 * s)) & 3;
       if (!d) continue;
       const t = this.texs.get(this.tex[s]);
-      const S = this.ss[s];
       const tid = (t && t.dim === d && !this.passTexIds.has(t.id) && !t.format.startsWith('depth')) ? (this.inSubmit.add(t.gpu), t.id) : -d;
-      key += `|${tid}:${S[1]},${S[2]},${S[3]},${S[5]},${S[6]},${S[7]},${S[10]}`;
+      key += `|${tid}:${this.ssKey(s)}`;
     }
     if (vsamp) {
       for (let s = 0; s < 4; s++) {
         const d = (vsamp >>> (2 * s)) & 3;
         if (!d) continue;
         const t = this.texs.get(this.tex[16 + s]);
-        const S = this.ss[16 + s];
         const tid = (t && t.dim === d && !this.passTexIds.has(t.id) && !t.format.startsWith('depth')) ? (this.inSubmit.add(t.gpu), t.id) : -d;
-        key += `|${tid}:${S[1]},${S[2]},${S[3]},${S[5]},${S[6]},${S[7]},${S[10]}`;
+        key += `|${tid}:${this.ssKey(16 + s)}`;
       }
     }
     let bg = this.g1s.get(key);
@@ -979,7 +1007,7 @@ export class Player {
         if (!d) continue;
         const t = this.texs.get(this.tex[s0 + s]);
         const view = (t && t.dim === d && !this.passTexIds.has(t.id) && !t.format.startsWith('depth')) ? t.view : this.dummyViews[d];
-        const sk = this.samplerKey(this.ss[s0 + s]);
+        const sk = this.ssKey(s0 + s);
         entries.push({ binding: base + 2 * s, resource: view });
         entries.push({ binding: base + 2 * s + 1, resource: this.sampler(sk) });
       }
@@ -1007,7 +1035,7 @@ export class Player {
     void this.dev.queue.onSubmittedWorkDone().then(() => {
       this.inFlight--;
       this.stats.inFlight = this.inFlight;
-      if (this.inFlight < 2) this.onWorkDone?.();
+      if (this.inFlight < 3) this.onWorkDone?.();
     });
     this.stats.frames++;
     const c4 = this.ctl / 4;
