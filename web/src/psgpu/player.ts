@@ -153,8 +153,8 @@ export class Player {
   private enc: GPUCommandEncoder | null = null; private pass: GPURenderPassEncoder | null = null; private passKey = '';
   private passTargets: Target[] = []; private passDepth: Target | null = null; private passTexIds = new Set<number>();
   private inSubmit = new Set<object>(); private temps: GPUBuffer[] = []; private blackView?: GPUTextureView;
-  // VP6 cutscene overlay path: compose YUV->RGBA and draw one fullscreen overlay.
-  // Used only for cutscene-like frames (few D3D draws). FE_BG/UI frames fall back to normal uploads.
+  // VP6 cutscene overlay path (smooth). Only for cutscene-like frames (very few draws).
+  // FE_BG/menu frames have UI draws -> no overlay so logo/"Press Any Key" stays visible.
   private movieY: Uint8Array | null = null;
   private movieU: Uint8Array | null = null;
   private movieV: Uint8Array | null = null;
@@ -166,11 +166,12 @@ export class Player {
   private movieView: GPUTextureView | null = null;
   private moviePipe: GPURenderPipeline | null = null;
   private movieSamp: GPUSampler | null = null;
-  private movieBindGroup: GPUBindGroup | null = null;
+  private movieBind: GPUBindGroup | null = null;
   private movieLastNewFrameAt = 0;
   private movieChromaPhase: 'u'|'v' = 'u';
   private frameDraws = 0;
   private lastFrameDraws = 0;
+  private movieUiCooldownUntil = 0;
   private ubuf: GPUBuffer; private ustage: Uint8Array; private uoff = 0;
   private vbuf: GPUBuffer; private vstage: Uint8Array; private voff = 0;
   private g0l: GPUBindGroupLayout; private g0: GPUBindGroup;
@@ -443,15 +444,17 @@ export class Player {
     const pw = bc ? (w + 3) & ~3 : w, y0 = bc ? row0 * 4 : row0;
     const ph = bc ? Math.min(rows * 4, ((h + 3) & ~3) - y0) : Math.min(rows, h - row0);
     if (ph <= 0) return;
-    // VP6 movie path. Cutscenes: compose YUV->RGBA overlay (fast, skips 3 plane uploads).
-    // FE_BG/UI (many draws last frame): fall back to normal plane uploads so D3D UI can render on top.
+    // VP6 movie path. For cutscene-like frames (few draws) use smooth RGBA overlay and skip
+    // expensive per-plane 720p uploads. For UI/FE_BG frames (many draws) fall back to normal
+    // D3D texture uploads so logo/"Press Any Key" and other UI remain visible.
     const rowsPerImage = bc ? rows * 4 : rows;
     const srcBytes = pitch * rowsPerImage;
     const movieLike = !bc && srcBytes >= 128 * 1024 && (w >= 320 && h >= 180) && (conv === 'l8' || conv === 'a8' || conv === 'copy');
     if (movieLike) {
-      const uiMode = this.lastFrameDraws > 80; // FE_BG/menu usually has many draws
+      const now = performance.now();
+      if (this.lastFrameDraws > 8) this.movieUiCooldownUntil = now + 4000; // UI/logo visible: keep overlay off for a bit
+      const uiMode = now < this.movieUiCooldownUntil;
       if (!uiMode) {
-        const now = performance.now();
         const plane = new Uint8Array(srcBytes);
         plane.set(this.u8.subarray(src, src + srcBytes));
         if (w >= 1000) {
@@ -465,10 +468,9 @@ export class Player {
           this.movieUVStride = pitch;
           this.movieDirty = !!(this.movieY && this.movieU && this.movieV);
         }
-        // Skip expensive plane upload; overlay will be drawn in frame().
-        return;
+        return; // skip slow 720p plane upload
       }
-      // UI mode: let normal upload happen (slower but correct for FE_BG + UI)
+      // UI mode: normal upload path (correct for FE_BG + logo/press-any-key UI)
     }
 
     if (conv === 'copy') {
@@ -1104,20 +1106,21 @@ export class Player {
       this.movieTex?.destroy();
       this.movieTex = this.dev.createTexture({size:[w,h],format:'rgba8unorm',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST|GPUTextureUsage.RENDER_ATTACHMENT});
       this.movieView = this.movieTex.createView();
-      this.movieBindGroup = null;
+      this.movieBind = null;
     }
     this.dev.queue.writeTexture({texture:this.movieTex}, out, {bytesPerRow:w*4}, [w,h,1]);
     this.movieDirty = false;
   }
   private movieDraw(cur: GPUTextureView) {
-    if (!this.movieView || performance.now() - this.movieLastNewFrameAt > 500) return;
-    // If UI/menu is drawing, don't cover it.
-    if (this.lastFrameDraws > 80) return;
+    const now = performance.now();
+    if (!this.movieView || now - this.movieLastNewFrameAt > 500) return;
+    // Never cover UI/logo/press-any-key (FE_BG or menus draw many things).
+    if (this.lastFrameDraws > 8 || now < this.movieUiCooldownUntil) return;
     this.movieEnsurePipe();
-    if (!this.movieBindGroup) this.movieBindGroup = this.dev.createBindGroup({layout:this.moviePipe!.getBindGroupLayout(0), entries:[{binding:0,resource:this.movieView},{binding:1,resource:this.movieSamp!}]});
+    if (!this.movieBind) this.movieBind = this.dev.createBindGroup({layout:this.moviePipe!.getBindGroupLayout(0), entries:[{binding:0,resource:this.movieView},{binding:1,resource:this.movieSamp!}]});
     const enc=this.dev.createCommandEncoder();
     const pass=enc.beginRenderPass({colorAttachments:[{view:cur,loadOp:'load',storeOp:'store'}]});
-    pass.setPipeline(this.moviePipe!); pass.setBindGroup(0,this.movieBindGroup); pass.draw(4); pass.end();
+    pass.setPipeline(this.moviePipe!); pass.setBindGroup(0,this.movieBind); pass.draw(4); pass.end();
     this.dev.queue.submit([enc.finish()]);
   }
 
