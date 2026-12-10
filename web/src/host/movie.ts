@@ -11,8 +11,10 @@ import type { GameMemory } from './memory';
 
 /** profile 0, level 3.0 (768x512 at 30 fps, the game's movies), 8 bits */
 export const AV1_CODEC = 'av01.0.04M.08';
-/** the picture of one frame, at most this long (then the frame before stays on screen) */
-const WAIT_MS = 250;
+/** The picture of one frame, at most this long (then the frame before stays on screen).
+ *  Cutscenes are paced by the game; waiting too long blocks the game thread and feels like lag.
+ *  Keep this short so a slow/missing decode drops a frame instead of stalling playback. */
+const WAIT_MS = 100;
 
 export type MovieCodec = 'av1' | 'vp6';
 
@@ -102,6 +104,7 @@ export async function movieDecode(memory: GameMemory, id: number, payload: numbe
   }
   m.key = false;
   if (!m.frame) {
+    // Give the decoder a moment to deliver output; if it doesn't, keep the last frame and move on.
     let timer: ReturnType<typeof setTimeout> | undefined;
     await new Promise<void>(r => { m.wake = r; timer = setTimeout(r, WAIT_MS); });
     clearTimeout(timer); m.wake = null;

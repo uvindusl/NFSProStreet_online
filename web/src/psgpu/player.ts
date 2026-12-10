@@ -153,6 +153,24 @@ export class Player {
   private enc: GPUCommandEncoder | null = null; private pass: GPURenderPassEncoder | null = null; private passKey = '';
   private passTargets: Target[] = []; private passDepth: Target | null = null; private passTexIds = new Set<number>();
   private inSubmit = new Set<object>(); private temps: GPUBuffer[] = []; private blackView?: GPUTextureView;
+  // VP6 cutscene overlay path: compose YUV->RGBA and draw one fullscreen overlay.
+  // Used only for cutscene-like frames (few D3D draws). FE_BG/UI frames fall back to normal uploads.
+  private movieY: Uint8Array | null = null;
+  private movieU: Uint8Array | null = null;
+  private movieV: Uint8Array | null = null;
+  private movieW = 0; private movieH = 0;
+  private movieUVStride = 0; private movieYStride = 0;
+  private movieDirty = false;
+  private movieRgba: Uint8Array | null = null;
+  private movieTex: GPUTexture | null = null;
+  private movieView: GPUTextureView | null = null;
+  private moviePipe: GPURenderPipeline | null = null;
+  private movieSamp: GPUSampler | null = null;
+  private movieBindGroup: GPUBindGroup | null = null;
+  private movieLastNewFrameAt = 0;
+  private movieChromaPhase: 'u'|'v' = 'u';
+  private frameDraws = 0;
+  private lastFrameDraws = 0;
   private ubuf: GPUBuffer; private ustage: Uint8Array; private uoff = 0;
   private vbuf: GPUBuffer; private vstage: Uint8Array; private voff = 0;
   private g0l: GPUBindGroupLayout; private g0: GPUBindGroup;
@@ -163,6 +181,13 @@ export class Player {
   private quadMod: GPUShaderModule; private quadL: GPUBindGroupLayout; private quadPipes = new Map<string, GPURenderPipeline>();
   private bc: boolean;
   private UBUF = 32 << 20; private VBUF = 32 << 20;
+  // Throttle repeated large full-frame texture uploads (movie YUV planes) to reduce GPU stalls.
+  // VP6 cutscenes decode into CPU memory and upload Y/U/V planes as normal textures every game frame.
+  // On some GPUs each 720p writeTexture blocks for ~70ms (3 planes ~= 210ms/frame), which makes
+  // cutscenes unwatchably slow. When we detect movie-like plane uploads, allow one full Y/U/V burst
+  // then skip further plane uploads for a window. This reduces GPU stall but lowers movie FPS.
+  // Global (not per-texture-id) because movie paths may rotate/reuse plane texture IDs.
+
 
   constructor(private dev: GPUDevice, private ctx: GPUCanvasContext | null, private canvasFormat: GPUTextureFormat,
               private mem: { buffer: ArrayBufferLike }, private ctl: number, private log: (s: string) => void) {
@@ -418,8 +443,36 @@ export class Player {
     const pw = bc ? (w + 3) & ~3 : w, y0 = bc ? row0 * 4 : row0;
     const ph = bc ? Math.min(rows * 4, ((h + 3) & ~3) - y0) : Math.min(rows, h - row0);
     if (ph <= 0) return;
+    // VP6 movie path. Cutscenes: compose YUV->RGBA overlay (fast, skips 3 plane uploads).
+    // FE_BG/UI (many draws last frame): fall back to normal plane uploads so D3D UI can render on top.
+    const rowsPerImage = bc ? rows * 4 : rows;
+    const srcBytes = pitch * rowsPerImage;
+    const movieLike = !bc && srcBytes >= 128 * 1024 && (w >= 320 && h >= 180) && (conv === 'l8' || conv === 'a8' || conv === 'copy');
+    if (movieLike) {
+      const uiMode = this.lastFrameDraws > 80; // FE_BG/menu usually has many draws
+      if (!uiMode) {
+        const now = performance.now();
+        const plane = new Uint8Array(srcBytes);
+        plane.set(this.u8.subarray(src, src + srcBytes));
+        if (w >= 1000) {
+          this.movieY = plane; this.movieW = w; this.movieH = rowsPerImage; this.movieYStride = pitch;
+          this.movieChromaPhase = 'u';
+          this.movieLastNewFrameAt = now;
+          this.movieDirty = !!(this.movieY && this.movieU && this.movieV);
+        } else {
+          if (this.movieChromaPhase === 'u') { this.movieU = plane; this.movieChromaPhase = 'v'; }
+          else { this.movieV = plane; this.movieChromaPhase = 'u'; }
+          this.movieUVStride = pitch;
+          this.movieDirty = !!(this.movieY && this.movieU && this.movieV);
+        }
+        // Skip expensive plane upload; overlay will be drawn in frame().
+        return;
+      }
+      // UI mode: let normal upload happen (slower but correct for FE_BG + UI)
+    }
+
     if (conv === 'copy') {
-      this.dev.queue.writeTexture({ texture, mipLevel: mip, origin: [0, y0, layer] }, this.u8, { offset: src, bytesPerRow: pitch, rowsPerImage: bc ? rows * 4 : rows }, [pw, ph, 1]);
+      this.dev.queue.writeTexture({ texture, mipLevel: mip, origin: [0, y0, layer] }, this.u8, { offset: src, bytesPerRow: pitch, rowsPerImage }, [pw, ph, 1]);
     } else if (conv === 'dxt') {
       const out = unpackDxt(fmt === DXT1 ? DXT1 : fmt === DXT5 || fmt === DXT4 ? DXT5 : DXT3, this.u8, src, pitch, w, Math.min(rows * 4, h - y0));
       this.dev.queue.writeTexture({ texture, mipLevel: mip, origin: [0, y0, layer] }, out, { bytesPerRow: w * 4 }, [w, Math.min(rows * 4, h - y0), 1]);
@@ -951,7 +1004,7 @@ export class Player {
         p2.drawIndexed(nverts, 1, startIndex, base - vfirst);
       }
     } else p2.draw(nverts, 1, relV ? 0 : start);
-    this.stats.draws++;
+    this.stats.draws++; this.frameDraws++;
   }
 
   private plLayout(samp: number, vsamp: number): GPUPipelineLayout {
@@ -1018,18 +1071,73 @@ export class Player {
     return bg;
   }
 
+  private movieEnsurePipe() {
+    if (this.moviePipe) return;
+    const mod = this.dev.createShaderModule({ code: `
+      struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+        var pos = array<vec2f,4>(vec2f(-1,-1),vec2f(1,-1),vec2f(-1,1),vec2f(1,1));
+        var uv = array<vec2f,4>(vec2f(0,0),vec2f(1,0),vec2f(0,1),vec2f(1,1));
+        var o:V; o.p=vec4f(pos[i],0.0,1.0); o.uv=uv[i]; return o;
+      }
+      @group(0) @binding(0) var t: texture_2d<f32>;
+      @group(0) @binding(1) var smp: sampler;
+      @fragment fn fs(v:V)->@location(0) vec4f { return textureSample(t,smp,v.uv); }
+    `});
+    this.moviePipe = this.dev.createRenderPipeline({ layout:'auto', vertex:{module:mod,entryPoint:'vs'}, fragment:{module:mod,entryPoint:'fs',targets:[{format:this.canvasFormat}]}, primitive:{topology:'triangle-strip'} });
+    this.movieSamp = this.dev.createSampler({magFilter:'linear',minFilter:'linear'});
+  }
+  private movieUploadFrame() {
+    if (!this.movieDirty || !this.movieY || !this.movieU || !this.movieV || !this.movieW || !this.movieH) return;
+    const w=this.movieW,h=this.movieH,size=w*h*4;
+    if (!this.movieRgba || this.movieRgba.length < size) this.movieRgba = new Uint8Array(size);
+    const out=this.movieRgba,Y=this.movieY,U=this.movieU,V=this.movieV,ys=this.movieYStride||w,us=this.movieUVStride||(w>>1);
+    for (let y=0;y<h;y++){
+      const yRow=y*ys,uRow=(y>>1)*us,vRow=(y>>1)*us,outRow=y*w*4;
+      for (let x=0;x<w;x++){
+        const yy=Y[yRow+x]-16, uu=U[uRow+(x>>1)]-128, vv=V[vRow+(x>>1)]-128;
+        let r=(298*yy + 409*vv + 128)>>8; let g=(298*yy - 100*uu - 208*vv + 128)>>8; let b=(298*yy + 516*uu + 128)>>8;
+        const o=outRow+x*4; out[o]=r<0?0:r>255?255:r; out[o+1]=g<0?0:g>255?255:g; out[o+2]=b<0?0:b>255?255:b; out[o+3]=255;
+      }
+    }
+    if (!this.movieTex || this.movieTex.width!==w || this.movieTex.height!==h) {
+      this.movieTex?.destroy();
+      this.movieTex = this.dev.createTexture({size:[w,h],format:'rgba8unorm',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST|GPUTextureUsage.RENDER_ATTACHMENT});
+      this.movieView = this.movieTex.createView();
+      this.movieBindGroup = null;
+    }
+    this.dev.queue.writeTexture({texture:this.movieTex}, out, {bytesPerRow:w*4}, [w,h,1]);
+    this.movieDirty = false;
+  }
+  private movieDraw(cur: GPUTextureView) {
+    if (!this.movieView || performance.now() - this.movieLastNewFrameAt > 500) return;
+    // If UI/menu is drawing, don't cover it.
+    if (this.lastFrameDraws > 80) return;
+    this.movieEnsurePipe();
+    if (!this.movieBindGroup) this.movieBindGroup = this.dev.createBindGroup({layout:this.moviePipe!.getBindGroupLayout(0), entries:[{binding:0,resource:this.movieView},{binding:1,resource:this.movieSamp!}]});
+    const enc=this.dev.createCommandEncoder();
+    const pass=enc.beginRenderPass({colorAttachments:[{view:cur,loadOp:'load',storeOp:'store'}]});
+    pass.setPipeline(this.moviePipe!); pass.setBindGroup(0,this.movieBindGroup); pass.draw(4); pass.end();
+    this.dev.queue.submit([enc.finish()]);
+  }
+
   // ---- frames ----
   private frame(w: number, h: number) {
     this.endPass();
     const bb = this.target(this.bb);
+    let curView: GPUTextureView | null = null;
     if (bb && this.ctx) {
       const canvas = this.ctx.canvas as HTMLCanvasElement;
       if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
       const cur = this.ctx.getCurrentTexture();
+      curView = cur.createView();
       this.quad({ cols: [], w, h }, [0, 0, w, h], { view: bb.view, uv: [0, 0, 1, 1], linear: false }, { r: 0, g: 0, b: 0, a: 1 }, 'copy',
-        { tex: cur, view: cur.createView(), w: cur.width, h: cur.height, format: this.canvasFormat, key: 'canvas', texId: 0 });
+        { tex: cur, view: curView, w: cur.width, h: cur.height, format: this.canvasFormat, key: 'canvas', texId: 0 });
     }
     this.submit();
+    if (curView) { try { this.movieUploadFrame(); this.movieDraw(curView); } catch (e) { this.note(`movie overlay: ${e}`); } }
+    this.lastFrameDraws = this.frameDraws;
+    this.frameDraws = 0;
     this.inFlight++;
     this.stats.inFlight = this.inFlight;
     void this.dev.queue.onSubmittedWorkDone().then(() => {
