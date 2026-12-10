@@ -79,7 +79,9 @@ for (const f of fs.readdirSync('src/app/lang')) if (f.endsWith('.json'))
 // the flags' pictures beside Your flag (settings-ui.ts): the game's own (runtime/flags.dat, web/tools/mkflags.mjs) as
 // one picture, /flags.png, FLAG_SHEET_COLS flags a row in src/app/flags.ts FLAG_CODES' order, which is the file's
 // (a flag out of its place stops the build); the browser fetches it when the row shows
-fs.writeFileSync(path.join(DIST, 'flags.png'), flagSheet(fs.readFileSync('../runtime/flags.dat'), fs.readFileSync('src/app/flags.ts', 'utf8')));
+const flagsPath = ['../runtime/flags.dat', '../lifter/runtime/flags.dat', 'runtime/web/runtime/flags.dat'].find(p => fs.existsSync(p));
+if (!flagsPath) throw new Error('flags.dat not found (looked in ../runtime/flags.dat, ../lifter/runtime/flags.dat, web/runtime/web/runtime/flags.dat)');
+fs.writeFileSync(path.join(DIST, 'flags.png'), flagSheet(fs.readFileSync(flagsPath), fs.readFileSync('src/app/flags.ts', 'utf8')));
 function flagSheet(bin, src) {
   const bad = what => { throw new Error(`runtime/flags.dat: ${what}`); };
   if (bin.toString('latin1', 0, 4) !== 'FLG1') bad('not FLG1');
