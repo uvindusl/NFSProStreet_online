@@ -452,7 +452,7 @@ export class Player {
     const movieLike = !bc && srcBytes >= 128 * 1024 && (w >= 320 && h >= 180) && (conv === 'l8' || conv === 'a8' || conv === 'copy');
     if (movieLike) {
       const now = performance.now();
-      if (this.lastFrameDraws > 8) this.movieUiCooldownUntil = now + 4000; // UI/logo visible: keep overlay off for a bit
+      if (this.lastFrameDraws > 8) { this.movieUiCooldownUntil = now + 4000; this.movieLastNewFrameAt = 0; } // UI/logo visible: keep overlay off for a bit
       const uiMode = now < this.movieUiCooldownUntil;
       if (!uiMode) {
         const plane = new Uint8Array(srcBytes);
