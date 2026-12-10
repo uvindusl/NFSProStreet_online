@@ -452,8 +452,20 @@ export class Player {
     const movieLike = !bc && srcBytes >= 128 * 1024 && (w >= 320 && h >= 180) && (conv === 'l8' || conv === 'a8' || conv === 'copy');
     if (movieLike) {
       const now = performance.now();
-      if (this.lastFrameDraws > 8) { this.movieUiCooldownUntil = now + 4000; this.movieLastNewFrameAt = 0; } // UI/logo visible: keep overlay off for a bit
-      const uiMode = now < this.movieUiCooldownUntil;
+      // Heuristic (from logs): logo/FE_BG UI frames are low draw (<=30), real menus are high (>80),
+      // cutscenes like career intro sit in the middle (~50) and should use the smooth overlay.
+      if (this.lastFrameDraws > 80) {
+        this.movieUiCooldownUntil = now + 4000; // real menu
+        this.movieLastNewFrameAt = 0;
+      } else if (this.lastFrameDraws > 30) {
+        // cutscene-ish (movie + subtitles/overlays): allow overlay, don't keep UI cooldown latched
+        this.movieUiCooldownUntil = 0;
+      } else {
+        // logo/press-any-key / FE_BG UI: latch cooldown so overlay doesn't pop back in
+        this.movieUiCooldownUntil = now + 4000;
+        this.movieLastNewFrameAt = 0;
+      }
+      const uiMode = this.lastFrameDraws > 80 || now < this.movieUiCooldownUntil;
       if (!uiMode) {
         const plane = new Uint8Array(srcBytes);
         plane.set(this.u8.subarray(src, src + srcBytes));
@@ -471,6 +483,7 @@ export class Player {
         return; // skip slow 720p plane upload
       }
       // UI mode: normal upload path (correct for FE_BG + logo/press-any-key UI)
+      if ((this.stats.frames % 30) === 0) console.log('[movie] fallback to slow upload path, lastFrameDraws=', this.lastFrameDraws, 'cooldown=', Math.max(0, this.movieUiCooldownUntil - now)|0, 'ms');
     }
 
     if (conv === 'copy') {
@@ -1115,7 +1128,7 @@ export class Player {
     const now = performance.now();
     if (!this.movieView || now - this.movieLastNewFrameAt > 500) return;
     // Never cover UI/logo/press-any-key (FE_BG or menus draw many things).
-    if (this.lastFrameDraws > 8 || now < this.movieUiCooldownUntil) return;
+    if (this.lastFrameDraws > 80 || now < this.movieUiCooldownUntil) return;
     this.movieEnsurePipe();
     if (!this.movieBind) this.movieBind = this.dev.createBindGroup({layout:this.moviePipe!.getBindGroupLayout(0), entries:[{binding:0,resource:this.movieView},{binding:1,resource:this.movieSamp!}]});
     const enc=this.dev.createCommandEncoder();
