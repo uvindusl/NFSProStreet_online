@@ -93,4 +93,4 @@ Third-party attributions are listed in [`THIRD_PARTY.md`](THIRD_PARTY.md).
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+PolyForm Noncommercial License 1.0.0 — see [`LICENSE`](LICENSE). Third-party components retain their respective licenses as noted in [`THIRD_PARTY.md`](THIRD_PARTY.md).
