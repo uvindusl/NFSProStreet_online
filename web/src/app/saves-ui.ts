@@ -265,6 +265,7 @@ export function prostreetSave(data: Uint8Array): Uint8Array | null {
   let at = payload + 0x1CC, used = 0;
   for (const c of chunks) {
     if (c.replaceDc6b) {
+      if (at + 0xC + PROSTREET_DC6B_WEB.length > payload + payloadSize) return null;
       o.setUint32(at, 0xdc6b027f, true);
       o.setUint32(at + 4, PROSTREET_DC6B_WEB.length, true);
       o.setUint32(at + 8, PROSTREET_DC6B_F2, true);
@@ -272,6 +273,7 @@ export function prostreetSave(data: Uint8Array): Uint8Array | null {
       at += 0xC + PROSTREET_DC6B_WEB.length;
       used += 0xC + PROSTREET_DC6B_WEB.length;
     } else if (c.replace4e8a) {
+      if (at + 0xC + PROSTREET_4E8A_WEB.length > payload + payloadSize) return null;
       o.setUint32(at, 0x4e8aa143, true);
       o.setUint32(at + 4, PROSTREET_4E8A_WEB.length, true);
       o.setUint32(at + 8, 0x01a93001, true);
@@ -279,6 +281,7 @@ export function prostreetSave(data: Uint8Array): Uint8Array | null {
       at += 0xC + PROSTREET_4E8A_WEB.length;
       used += 0xC + PROSTREET_4E8A_WEB.length;
     } else {
+      if (at + 0xC + c.size > payload + payloadSize) return null;
       out.set(data.subarray(c.at, c.at + 0xC + c.size), at);
       at += 0xC + c.size;
       used += 0xC + c.size;
@@ -316,8 +319,10 @@ export async function readBackup(buf: Uint8Array, fileName = 'the file', here: s
   catch (err) {
     if (err instanceof ZipError && err.message === 'not a zip file') {
       const raw = fileName.split(/[\\/]/).pop() || 'savefile';
-      const path = /^(alias|career|progress|settings|options|unlock)/i.test(raw) ? `NFS ProStreet/${raw}` : raw;
-      const out: Restore = { kind: 'backup', entries: [{ path, data: buf }], profiles: [], skipped: [], refused: [], modded: [], edited: [], repaired: [] };
+      const isPs = /^(alias|career|progress|settings|options|unlock)/i.test(raw);
+      const path = isPs ? `NFS ProStreet/${raw}/${raw}` : raw;
+      const data = isPs ? (prostreetSave(buf) ?? buf) : buf;
+      const out: Restore = { kind: 'backup', entries: [{ path, data }], profiles: [], skipped: [], refused: [], modded: [], edited: [], repaired: [] };
       return finalPaths(out);
     }
     throw err;
@@ -345,10 +350,13 @@ export async function readBackup(buf: Uint8Array, fileName = 'the file', here: s
     return (other += size) <= MAX_OTHER || ((other -= size), false);
   }, refused);
   let files = all.map(e => ({ path: local(e.name)!, data: e.data, mtime: e.mtime }));
-  // Bare ProStreet save files (ALIAS_*/CAREER_*/etc.) with no folder: place them under NFS ProStreet/.
+  // Bare ProStreet save files (ALIAS_*/CAREER_*/etc.) with no folder: place them under NFS ProStreet/<name>/<name>.
   const prostreetFile = (p: string) => /^(alias|career|progress|settings|options|unlock)/i.test(p.split('/').pop() ?? '');
   if (files.length && files.every(e => !e.path.includes('/')) && files.some(e => prostreetFile(e.path))) {
-    files = files.map(e => ({ ...e, path: `NFS ProStreet/${e.path}` }));
+    files = files.map(e => {
+      const name = e.path.split('/').pop() ?? e.path;
+      return { ...e, path: `NFS ProStreet/${name}/${name}` };
+    });
   }
   const looksProStreet = files.some(e => e.path.toLowerCase().startsWith('nfs prostreet/')) || files.some(e => /\/(alias|career)/i.test('/' + e.path));
   // ProStreet saves (or any non-UG2 zip backup): keep all safe files as a backup instead of UG2 profile parsing.

@@ -4227,6 +4227,7 @@
           let at = payload + 0x1cc, used = 0;
           for (const c of chunks) {
             if (c.replaceDc6b) {
+              if (at + 0xc + PROSTREET_DC6B_WEB.length > payload + payloadSize) return null;
               o.setUint32(at, 0xdc6b027f, true);
               o.setUint32(at + 4, PROSTREET_DC6B_WEB.length, true);
               o.setUint32(at + 8, PROSTREET_DC6B_F2, true);
@@ -4234,6 +4235,7 @@
               at += 0xc + PROSTREET_DC6B_WEB.length;
               used += 0xc + PROSTREET_DC6B_WEB.length;
             } else if (c.replace4e8a) {
+              if (at + 0xc + PROSTREET_4E8A_WEB.length > payload + payloadSize) return null;
               o.setUint32(at, 0x4e8aa143, true);
               o.setUint32(at + 4, PROSTREET_4E8A_WEB.length, true);
               o.setUint32(at + 8, 0x01a93001, true);
@@ -4241,6 +4243,7 @@
               at += 0xc + PROSTREET_4E8A_WEB.length;
               used += 0xc + PROSTREET_4E8A_WEB.length;
             } else {
+              if (at + 0xc + c.size > payload + payloadSize) return null;
               out.set(u8.subarray(c.at, c.at + 0xc + c.size), at);
               at += 0xc + c.size;
               used += 0xc + c.size;
@@ -4287,6 +4290,7 @@
                         c.charCodeAt(0),
                       );
                       const target = normalizeSavePath(item.name);
+                      if (!target) continue;
                       await writeNestedFile(dir, target, mendedSave(target, bin));
                       imported++;
                     }
