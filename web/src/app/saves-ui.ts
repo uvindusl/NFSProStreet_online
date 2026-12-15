@@ -9,7 +9,7 @@
 // it stays on the server.
 
 import { cacheBytes, clearCache, filesOf, pruneSaveDir, UndoPending, writeTogether, type BesideFile, isScreenshot, listFiles, listProfiles, PROFILES_DIR, readBytes, readText, UNREADABLE, writeFile, type Entry, type Profile } from './savefs';
-import { AUTOSAVE_SEEN, coverOf, fixedName, GIVE_MAX, isGivenName, isProfileFile, isProfileName, garageModCars, mendedBefore, modCars, profileInside, renameProfile, deleteProfile, sameCareer, sealed, withName, type RenameFiles } from './profile';
+import { AUTOSAVE_SEEN, checksum, coverOf, fixedName, GIVE_MAX, isGivenName, isProfileFile, isProfileName, garageModCars, mendedBefore, modCars, profileInside, renameProfile, deleteProfile, sameCareer, sealed, withName, type RenameFiles } from './profile';
 import { listZip, unzip, zip, ZipError, type ZipEntry } from './zip';
 import { downloadBlob, stamp } from './logs';
 import { fmtBytes } from './checks';
@@ -127,18 +127,215 @@ export interface Restore {
 export type FileIn = { path: string; data: Uint8Array; mtime?: number };
 const lower = (s: string) => s.toLowerCase();
 
+/**
+ * The savable chunks this build's own save writes (an alias's and a career's, in the order its loader walks them).  A
+ * save of another ProStreet build can hold chunks this one does not know: the loader takes one chunk per savable
+ * registry entry, so one it does not know shifts every chunk after it by one, and the alias or career comes in empty
+ * (a career of 0%).  Such a save is mended to the chunks here before it is written (prostreetSave).
+ */
+const PROSTREET_CHUNKS = new Set([
+  0x4e8aa143, 0x9f72f194, 0xdc6b027f, 0x6cc89c57, 0xc3ec4947, 0xb74c1044, 0x8c4a2dc0, 0x9cb326c2, 0x39156567,
+  0x8b7d0aad, 0x8b7d0aae, 0x8b7d0aaf, 0x8b7d0ab0, 0x322ed42f,
+  0xb67f6cc6, 0x3b309e09, 0x51a41b14, 0x47a07113, 0x885b4ddc, 0xd548266c,
+]);
+
+// Career chunk 0xdc6b027f (500 bytes on retail PC, 504 on this web build) has a different payload format on retail PC
+// saves. Keeping the PC payload makes the career load but show 0% progress; the other career chunks hold the actual
+// progress/cars. When an imported career carries the incompatible (non-web) form, replace it with this web-compatible
+// template so progress is recognized (evidence: A/B swap on a real PC save; see issue #60).
+const PROSTREET_DC6B_F2 = 0x69006101;
+const PROSTREET_DC6B_WEB = (() => {
+  const b64 = 'Y29uX2phcGEAAAAABAAAAABpY28PAAAAAAAAAAgAAAAAb25fc3RhcijxBEMAcm9hZDAxLnRnYQAAAAAACAAAAABhAGljb25fAACAP2QudGdhAENyb3NzLgAAAAAIAAAAAHlfZW50ZXIAAAAAAENpcmNsZS50Z2EAAAAAAAgAAAAAdGdhAFRyaQAAgD9lLnRnYQBQQ19rZXkAAAAACAAAAABpY29uX3N0AACAP3MudGdhAAAAUnNScQAAAAAIAAAAAPvP3wAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAA6PZYlCQAAAAAAAAACAAAAAAAAAAAAAAAAAAAADYAAAABAAAAAAAAAAAAAAAIAAAAAMK/v0cAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAQswwsmsAAAAAAAAACAAAAAAAAAAAAAAAAAAAAH4AAAABAAAAAAAAAAAAAAAIAAAAALOXEIsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAgD8AAAAAqhsxdakAAAAAAAAACAAAAAAAAAAAAAAAAACAP7YAAAABAAAAAAAAAAAAAAAIAAAAAIlajMEAAAAAAIA/AAAAAAAAAAAAAAAA';
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+})();
+const PROSTREET_4E8A_WEB_B64 =
+  'AEAAAP////8AAAAAhBUAAAAgAACAAEAAMzstNDAwNTYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABCZWF0X1Nob3dkb3duXzE7ZGVmYXVsdDswQEJl' +
+  'YXRfU2hvd2Rvd25fMjtkZWZhdWx0OzBAQmVhdF9TaG93ZG93bl8zO2RlZmF1bHQ7MEBCZXN0X0JsdWVwcmludDtkZWZhdWx0OzBAQ2FyZWVyX0RvbWluYXRp' +
+  'b247ZGVmYXVsdDswQENvbW11bml0eV9SYWNlX0RheV8xO2RlZmF1bHQ7MEBDb21tdW5pdHlfUmFjZV9EYXlfMjtkZWZhdWx0OzBAQ29vcF9WaWN0b3J5O2Rl' +
+  'ZmF1bHQ7MEBEcmFnX0tpbmc7ZGVmYXVsdDswQERyYWdfTWFzdGVyO2RlZmF1bHQ7MEBEcmlmdF9LaW5nO2RlZmF1bHQ7MEBEcmlmdF9NYXN0ZXI7ZGVmYXVs' +
+  'dDswQEVBX01vZGVyYXRvcjtkZWZhdWx0OzBARmlyc3RfMTJfUGxheWVyX1JhY2U7ZGVmYXVsdDswQEZpcnN0X0JpZ19DcmFzaDtkZWZhdWx0OzBAR3JpcF9L' +
+  'aW5nO2RlZmF1bHQ7MEBHcmlwX01hc3RlcjtkZWZhdWx0OzBASG9yc2Vwb3dlcjtkZWZhdWx0OzBAS2VlcF9Pbl9XaGVlbGluO2RlZmF1bHQ7MEBNYW51YWxf' +
+  'Q2x1dGNoO2RlZmF1bHQ7MEBNYW51YWxfU2hpZnQ7ZGVmYXVsdDswQFBlcmZlY3RfVGlyZV9HcmlwO2RlZmF1bHQ7MEBQaG90b2dyYXBoZXI7ZGVmYXVsdDsw' +
+  'QFJhY2VfRGF5X0RvbWluYXRpb247ZGVmYXVsdDswQFJhY2VfRGF5X0xlYWRlcjtkZWZhdWx0OzBAUmFjZV9EYXlfVmljdG9yeTtkZWZhdWx0OzBAUnlvc19S' +
+  'ZWNvcmRfMTtkZWZhdWx0OzBAUnlvc19SZWNvcmRfMTA7ZGVmYXVsdDswQFJ5b3NfUmVjb3JkXzI7ZGVmYXVsdDswQFJ5b3NfUmVjb3JkXzM7ZGVmYXVsdDsw' +
+  'QFJ5b3NfUmVjb3JkXzQ7ZGVmYXVsdDswQFJ5b3NfUmVjb3JkXzU7ZGVmYXVsdDswQFJ5b3NfUmVjb3JkXzY7ZGVmYXVsdDswQFJ5b3NfUmVjb3JkXzc7ZGVm' +
+  'YXVsdDswQFJ5b3NfUmVjb3JkXzg7ZGVmYXVsdDswQFJ5b3NfUmVjb3JkXzk7ZGVmYXVsdDswQFNhZmVfRHJpdmVyO2RlZmF1bHQ7MEBTaGFyZV9BX0JsdWVw' +
+  'cmludDtkZWZhdWx0OzBAU2hhcmVkX0JsdWVwcmludF8xO2RlZmF1bHQ7MEBTaGFyZWRfQmx1ZXByaW50XzI7ZGVmYXVsdDswQFNoYXJlZF9SYWNlX0RheV8x' +
+  'O2RlZmF1bHQ7MEBTaGFyZWRfUmFjZV9EYXlfMjtkZWZhdWx0OzBAU2hvd2Rvd25fS2luZztkZWZhdWx0OzBAU3BlZWRfS2luZztkZWZhdWx0OzBAU3BlZWRf' +
+  'TWFzdGVyO2RlZmF1bHQ7MEBUdW5lcl9LaW5nO2RlZmF1bHQ7MEBWaXJ1c18xO2RlZmF1bHQ7MEBWaXJ1c18yO2RlZmF1bHQ7MEBjb21tdW5pdHlfcmFjZV9k' +
+  'YXlfMztkZWZhdWx0OzBAY3JlYXRlX2FfYmx1ZXByaW50X29uX3dlYjtkZWZhdWx0OzBAY3JlYXRlX2FfcmFjZWRheV9vbl93ZWI7ZGVmYXVsdDswQGRvbWlu' +
+  'YXRpb25fMTEwO2RlZmF1bHQ7MEBwbGF5X3RoZV9uZnNwc19kZW1vO2RlZmF1bHQ7MEByYWlzaW5nX3RoZV9iYXI7ZGVmYXVsdDswQHZpcnVzXzM7ZGVmYXVs' +
+  'dDswQHZpcnVzXzQ7ZGVmYXVsdDswQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' +
+  'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+
+const PROSTREET_4E8A_WEB = (() => {
+  const bin = atob(PROSTREET_4E8A_WEB_B64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+})();
+function isWebDc6b(data: Uint8Array, off: number): boolean {
+  // web format starts with "con_japa"
+  const s = [99, 111, 110, 95, 106, 97, 112, 97];
+  if (off + s.length > data.length) return false;
+  for (let i = 0; i < s.length; i++) if (data[off + i] !== s[i]) return false;
+  return true;
+}
+
+/**
+ * A ProStreet save file ("20CM": a header of 0x1C bytes with the three checksums, the struct, then the payload whose
+ * chunks start at 0x1CC) with the chunks this build does not know left out, its chunk count and struct used-bytes
+ * mended and its three checksums made again (checksum: profile.ts), or null when it is not one or has no chunk to
+ * leave out.  Nothing else changes: the file's size stays (the chunk area is zeroed past the last chunk), so the
+ * fields a reader has before the payload (total, struct and payload sizes) stay as they were.
+ */
+export function prostreetSave(data: Uint8Array): Uint8Array | null {
+  if (data.length < 0x1C + 0x1CC || data[0] !== 0x32 || data[1] !== 0x30 || data[2] !== 0x43 || data[3] !== 0x4D) return null;
+  const v = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const structSize = v.getUint32(8, true), payloadSize = v.getUint32(0xC, true);
+  const payload = 0x1C + structSize;
+  if (structSize < 8 || payload + 0x1CC > data.length || payload + payloadSize > data.length) return null;
+  const count = v.getUint32(payload + 0x10, true), chunks: { at: number; size: number; replaceDc6b?: boolean; replace4e8a?: boolean }[] = [];
+  let fixDc6b = false;
+  for (let i = 0, at = payload + 0x1CC; i < count; i++) {
+    if (at + 0xC > payload + payloadSize) return null;
+    const tid = v.getUint32(at, true), size = v.getUint32(at + 4, true);
+    if (at + 0xC + size > payload + payloadSize) return null;
+    if (PROSTREET_CHUNKS.has(tid)) {
+      // Only the career 0xdc6b027f (500/504 bytes) uses the web "con_japa" format; the alias 0xdc6b027f is a different
+      // 180-byte chunk and must not be replaced with the career template.
+      const replaceDc6b = tid === 0xdc6b027f && size > 256 && (size !== PROSTREET_DC6B_WEB.length || !isWebDc6b(data, at + 0xC));
+      // Alias chunk 0x4e8aa143 (PC "DXT5" header form) breaks in-game audio in this web build; replace with the
+      // web-known-good template (keeps name/identity; progress lives in career chunks). (issue #60 / A-B test)
+      const replace4e8a = tid === 0x4e8aa143 && size > 1000 && data[at + 0xC] === 0x44 && data[at + 0xD] === 0x58 && data[at + 0xE] === 0x54 && data[at + 0xF] === 0x35;
+      if (replaceDc6b || replace4e8a) fixDc6b = true;
+      chunks.push({ at, size, replaceDc6b, replace4e8a });
+    }
+    at += 0xC + size;
+  }
+  if (chunks.length === count && !fixDc6b) return null;    // every chunk this build knows and compatible: as it is
+  const out = data.slice(), o = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  let at = payload + 0x1CC, used = 0;
+  for (const c of chunks) {
+    if (c.replaceDc6b) {
+      o.setUint32(at, 0xdc6b027f, true);
+      o.setUint32(at + 4, PROSTREET_DC6B_WEB.length, true);
+      o.setUint32(at + 8, PROSTREET_DC6B_F2, true);
+      out.set(PROSTREET_DC6B_WEB, at + 0xC);
+      at += 0xC + PROSTREET_DC6B_WEB.length;
+      used += 0xC + PROSTREET_DC6B_WEB.length;
+    } else if (c.replace4e8a) {
+      o.setUint32(at, 0x4e8aa143, true);
+      o.setUint32(at + 4, PROSTREET_4E8A_WEB.length, true);
+      o.setUint32(at + 8, 0x01a93001, true);
+      out.set(PROSTREET_4E8A_WEB, at + 0xC);
+      at += 0xC + PROSTREET_4E8A_WEB.length;
+      used += 0xC + PROSTREET_4E8A_WEB.length;
+    } else {
+      out.set(data.subarray(c.at, c.at + 0xC + c.size), at);
+      at += 0xC + c.size;
+      used += 0xC + c.size;
+    }
+  }
+  out.fill(0, at, payload + payloadSize);
+  o.setUint32(payload + 0x10, chunks.length, true);
+  o.setUint32(0x1C + 4, used, true);                        // the struct's used bytes
+  o.setUint32(0x10, checksum(out.subarray(0x1C, payload)), true);
+  o.setUint32(0x14, checksum(out.subarray(payload, payload + payloadSize)), true);
+  o.setUint32(0x18, checksum(out.subarray(0, 0x18)), true);
+  return out;
+}
+
+/** The ProStreet saves among files that a file of another build may have written: each save file of an alias or a
+ *  career folder mended (prostreetSave; one this build knows is left as it is). */
+function prostreetSaves(files: FileIn[]): FileIn[] {
+  for (const f of files) {
+    const s = f.path.split('/');
+    if (s.length !== 3 || s[0] !== 'NFS ProStreet' || lower(s[1]) !== lower(s[2]) || !/^(alias|career)_/i.test(s[1])) continue;
+    f.data = prostreetSave(f.data) ?? f.data;
+  }
+  return files;
+}
+
 /** A zip of this page's backup or of the PC game's profiles, or a profile's own file (fileName: its name, for the
  *  messages); here: the profiles in this browser, whose names a profile added beside them with its name mended does not take.
  *  A name the game's own box does not make (isGivenName: a longer one from NFSU2 Extra Options, or another browser's) is
  *  mended, so the game lists it; cloud saves keep every name (readVault). */
 export async function readBackup(buf: Uint8Array, fileName = 'the file', here: string[] = []): Promise<Restore> {
   if (isProfileFile(buf)) return finalPaths(profilesIn([{ path: fileName, data: buf }], [], here, isGivenName));
+  // Not a zip: accept a single ProStreet save file (e.g. ALIAS_*/CAREER_*).
+  let listed: string[];
+  try { listed = await listZip(buf); }
+  catch (err) {
+    if (err instanceof ZipError && err.message === 'not a zip file') {
+      const raw = fileName.split(/[\\/]/).pop() || 'savefile';
+      const path = /^(alias|career|progress|settings|options|unlock)/i.test(raw) ? `NFS ProStreet/${raw}` : raw;
+      const out: Restore = { kind: 'backup', entries: [{ path, data: buf }], profiles: [], skipped: [], refused: [], modded: [], edited: [], repaired: [] };
+      return finalPaths(out);
+    }
+    throw err;
+  }
   // a backup zipped from a folder ("saves/NFS Underground 2/...") still restores: strip one common top folder
-  const listed = await listZip(buf);
   const names = listed.map(n => entryPath(n, true)).filter((x): x is string => !!x);
-  const top = names.length && names.every(n => n.includes('/') && n.split('/')[0] === names[0].split('/')[0]) &&
+  let top = names.length && names.every(n => n.includes('/') && n.split('/')[0] === names[0].split('/')[0]) &&
     !names.some(n => n.startsWith(PROFILES_DIR + '/')) ? names[0].split('/')[0] + '/' : '';
-  const local = (name: string) => { let p = entryPath(name, true); if (p && top && p.startsWith(top)) p = p.slice(top.length); return p; };
+  // But never strip the actual ProStreet save folder name itself.
+  if (top.toLowerCase() === 'nfs prostreet/') top = '';
+  // ProStreet PC saves live under .../NFS ProStreet/ (or savedata/NFS ProStreet/); strip common wrappers.
+  const strip = (p: string) => {
+    let q = p;
+    if (top && q.startsWith(top)) q = q.slice(top.length);
+    if (q.toLowerCase().startsWith('savedata/')) q = q.slice('savedata/'.length);
+    return q;
+  };
+  const local = (name: string) => { const p = entryPath(name, true); return p ? strip(p) : p; };
   let shots = 0, other = 0;
   const refused: string[] = [];
   const all = await unzip(buf, (name, size) => {
@@ -147,8 +344,24 @@ export async function readBackup(buf: Uint8Array, fileName = 'the file', here: s
     if (isScreenshot(p)) return (shots += size) <= MAX_SHOTS || ((shots -= size), false);
     return (other += size) <= MAX_OTHER || ((other -= size), false);
   }, refused);
-  const files = all.map(e => ({ path: local(e.name)!, data: e.data, mtime: e.mtime }));
-  return finalPaths(files.some(e => e.path === 'registry.txt' || e.path === 'settings.ini') ? backupIn(files, refused, isGivenName) : profilesIn(files, refused, here, isGivenName));
+  let files = all.map(e => ({ path: local(e.name)!, data: e.data, mtime: e.mtime }));
+  // Bare ProStreet save files (ALIAS_*/CAREER_*/etc.) with no folder: place them under NFS ProStreet/.
+  const prostreetFile = (p: string) => /^(alias|career|progress|settings|options|unlock)/i.test(p.split('/').pop() ?? '');
+  if (files.length && files.every(e => !e.path.includes('/')) && files.some(e => prostreetFile(e.path))) {
+    files = files.map(e => ({ ...e, path: `NFS ProStreet/${e.path}` }));
+  }
+  const looksProStreet = files.some(e => e.path.toLowerCase().startsWith('nfs prostreet/')) || files.some(e => /\/(alias|career)/i.test('/' + e.path));
+  // ProStreet saves (or any non-UG2 zip backup): keep all safe files as a backup instead of UG2 profile parsing.
+  if (looksProStreet) {
+    const out: Restore = { kind: 'backup', entries: prostreetSaves(files), profiles: [], skipped: refused, refused: [], modded: [], edited: [], repaired: [] };
+    return finalPaths(out);
+  }
+  if (files.some(e => e.path === 'registry.txt' || e.path === 'settings.ini')) return finalPaths(backupIn(files, refused, isGivenName));
+  const ug2 = profilesIn(files, refused, here, isGivenName);
+  if (ug2.profiles.length || ug2.refused.length) return finalPaths(ug2);
+  // Fallback: generic save backup (unknown layout) so ProStreet save files are not dropped.
+  const out: Restore = { kind: 'backup', entries: prostreetSaves(files), profiles: [], skipped: refused, refused: [], modded: [], edited: [], repaired: [] };
+  return finalPaths(out);
 }
 
 /**
@@ -298,7 +511,7 @@ export async function readVault(buf: Uint8Array): Promise<Restore> {
     return !!p && !isScreenshot(p) && size <= MAX_ENTRY && ((other += size) <= MAX_OTHER || ((other -= size), false));
   }, refused);
   const files = all.map(e => ({ path: entryPath(e.name, true)!, data: e.data, mtime: e.mtime }));
-  return finalPaths(backupIn(kept(files), refused));
+  return finalPaths(backupIn(prostreetSaves(kept(files)), refused));
 }
 
 /**
