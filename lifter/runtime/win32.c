@@ -1549,15 +1549,24 @@ static int hot_kind(uint32_t idx, const char *n) {
 /* The game's main thread waits for the drawing thread at the end of each frame by calling SleepEx(0) until the word at
  * FRAME_BUSY is no longer 1 (sub_004b0340), which kept a processor core busy for half of the time.  It sleeps on the word
  * instead, and is woken by the drawing thread's next call after it clears the word (sub_004b0100 reads the clock); at the
- * latest it looks again after 1 ms.  PROSTREET_SPIN=1 waits as the game does. */
+ * latest it looks again after 1 ms.  The drawing thread waited for its next frame in the same way, for the word to be
+ * 1 (sub_004b0100): it is woken by the first import the main thread calls after setting it, or looks again after
+ * 0.25 ms (the loop also watches for the end of the game).  PROSTREET_SPIN=1 waits as the game does. */
 #define FRAME_BUSY 0x00bfc020u
+static int g_draw_asleep;
 static int frame_sleep(const CPU *c) {
 #ifdef __wasm__
     static int spin = -1;
-    if (c->eip != 0x0090489fu || MR32(c->esp + 8) != 0x004b0393u) return 0;
+    if (c->eip != 0x0090489fu) return 0;
+    const uint32_t from = MR32(c->esp + 8);
+    if (from != 0x004b0393u && from != 0x004b01c1u) return 0;
     if (spin < 0) { const char *e = getenv("PROSTREET_SPIN"); spin = e && *e == '1'; }
     if (spin) return 0;
-    __builtin_wasm_memory_atomic_wait32((int *)(g_mem + FRAME_BUSY), 1, 1000 * 1000);
+    if (from == 0x004b01c1u) {
+        __atomic_store_n(&g_draw_asleep, 1, __ATOMIC_SEQ_CST);
+        __builtin_wasm_memory_atomic_wait32((int *)(g_mem + FRAME_BUSY), 0, 250 * 1000);
+        __atomic_store_n(&g_draw_asleep, 0, __ATOMIC_SEQ_CST);
+    } else __builtin_wasm_memory_atomic_wait32((int *)(g_mem + FRAME_BUSY), 1, 1000 * 1000);
     return 1;
 #else
     return 0;
@@ -1566,6 +1575,14 @@ static int frame_sleep(const CPU *c) {
 static inline void frame_wake(const CPU *c) {
 #ifdef __wasm__
     if (c->eip == 0x004b0266u) __builtin_wasm_memory_atomic_notify((int *)(g_mem + FRAME_BUSY), 1u << 30);
+#endif
+}
+static inline void draw_wake(void) {
+#ifdef __wasm__
+    if (__builtin_expect(__atomic_load_n(&g_draw_asleep, __ATOMIC_RELAXED), 0) && MR32(FRAME_BUSY) == 1) {
+        __atomic_store_n(&g_draw_asleep, 0, __ATOMIC_SEQ_CST);
+        __builtin_wasm_memory_atomic_notify((int *)(g_mem + FRAME_BUSY), 1u << 30);
+    }
 #endif
 }
 #define GF(a) ((void *)(uintptr_t)(g_mem + (a)))
@@ -1619,6 +1636,7 @@ int win32_call(CPU *c, uint32_t idx) {
     POP32(c->eip);                 /* the caller's return address */
     const uint32_t ret_eip = c->eip;
     if (!g_dbg_off) g_calls[idx]++;     /* (counted only when debugging: the busy threads shared its cache lines) */
+    draw_wake();
     if (g_dbg_off) {
         int kind = idx < sizeof g_hot ? g_hot[idx] : HOT_NONE;
         uint32_t hr;

@@ -537,6 +537,13 @@ int com_constf_direct(void) {
     return g_dbg_off && dev && dev_plain(94, "SetVertexShaderConstantF") && dev_plain(109, "SetPixelShaderConstantF")
         && MR32(MR32(dev) + 4u * 94) == base + 94u && MR32(MR32(dev) + 4u * 109) == base + 109u;
 }
+/* The same for its SetTexture, SetVertexShader and SetPixelShader. */
+int com_set_direct(void) {
+    uint32_t dev = com_get_device(), base = COM_MAGIC | (uint32_t)IF_DEV << 16;
+    if (!dev || !dev_plain(65, "SetTexture") || !dev_plain(92, "SetVertexShader") || !dev_plain(107, "SetPixelShader")) return 0;
+    uint32_t vt = MR32(dev);
+    return g_dbg_off && MR32(vt + 4u * 65) == base + 65u && MR32(vt + 4u * 92) == base + 92u && MR32(vt + 4u * 107) == base + 107u;
+}
 int com_call(CPU *c, uint32_t magic) {
     POP32(c->eip);
     uint32_t iface = (magic >> 16) & 0xFFFu;

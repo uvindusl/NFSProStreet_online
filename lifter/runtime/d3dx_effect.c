@@ -58,10 +58,16 @@ typedef struct {
     struct PresRegs *kept;                  /* what it left; NULL before the first run or if that failed */
 } FxPres;
 
+/* What upload() needs to see that a float constant has not changed, side by side: the constant and its parameter lie
+ * in four places in memory, and a heavy frame asks this 100,000 times. */
+typedef struct { const uint64_t *ver; uint32_t low; uint8_t reg, i; uint16_t count; } FxQuick;
+
 typedef struct {
     uint32_t bytecode, size, obj;           /* guest copy of the bytecode; device shader object */
     int is_ps, nconst, has_pres;
     FxConst *consts;
+    FxQuick *quick; int nquick;             /* the float constants (quick_make); nquick -1: not to be used */
+    uint8_t *rest; int nrest;               /* the other constants with something to set */
     FxPres *pres;
 } FxShader;
 
@@ -679,6 +685,37 @@ static int constf_direct(const Fx *fx) {
     return MR32(vt + 4u * 14) == 0x007063e0u && MR32(vt + 4u * 18) == 0x00706460u && MR32(0x00bfc10cu) == com_get_device();
 }
 
+/* The state manager keeps the last value of every render state and sampler state (0xabfee8, 0xac0dc8) and does nothing
+ * for the same again; textures and shaders it passes on to the device, where the same again does nothing either.  When
+ * it is that manager, those calls are not made: nearly all of them, some 10,000 in a heavy frame. */
+extern int com_set_direct(void);
+static int mgr_known(const Fx *fx) {
+    if (!fx->manager || !mem_is_committed(fx->manager) || !mem_is_committed(MR32(fx->manager))) return 0;
+    uint32_t vt = MR32(fx->manager);
+    return MR32(vt + 4u * 7) == 0x007064c0u && MR32(vt + 4u * 8) == 0x00706340u && MR32(vt + 4u * 10) == 0x00706500u
+        && MR32(vt + 4u * 13) == 0x007063c0u && MR32(vt + 4u * 17) == 0x00706440u && MR32(0x00bfc10cu) == com_get_device()
+        && com_set_direct();
+}
+static int same_again(int what, const uint32_t *a) {
+    switch (what) {
+    case SM_RS: return a[0] < 256 && MR32(0x00abfee8u + 4u * a[0]) == a[1];
+    case SM_SAMP: return a[0] < 512 && a[1] < 16 && MR32(0x00ac0dc8u + 4u * (a[0] * 13u + a[1])) == a[2];
+    case SM_TEX: return gpu_rec_tex_same(a[0], a[1]);
+    case SM_VS: case SM_PS: return gpu_rec_shader_same(what == SM_PS, a[0]);
+    }
+    return 0;
+}
+static void sm_new(CPU *c, Fx *fx, int known, int what, int n, const uint32_t *a) {
+    if (known) {
+#ifdef GR_CHECK
+        static unsigned long all, left; all++; left += (unsigned long)same_again(what, a);
+        if (all % 5000000 == 0) fprintf(stderr, "GRCHECK: %lu of %lu state calls could be left out\n", left, all);
+#endif
+        if (same_again(what, a)) return;
+    }
+    sm(c, fx, what, n, a);
+}
+
 /* ---- preshader VM ----------------------------------------------------------
  * The FXLC format as Wine's d3dx9 (preshader.c) reads it.  An instruction is
  * a code DWORD (opcode in bits 20-30, bit 31 = first input is a scalar,
@@ -852,17 +889,50 @@ static void uv_scale_standin(const FxConst *k, float *regs) {
     if (on && regs[0] == 0.0f && !strcmp(k->name, "cfScaleUVs")) regs[0] = 1.0f;
 }
 
-static void upload(CPU *c, Fx *fx, FxShader *sh) {
-    if (!sh) return;
-    const int direct = constf_direct(fx);
+static uint32_t tag_low(const FxConst *k, const FxParam *p) {
+    /* what the registers would get depends on the value, the first register and the constant's shape */
+    return (k->reg & 255u) << 11 | (k->cls == 3 ? 1024u : 0) | (p->cls == 2 ? 512u : 0) | (p->cols & 7u) << 6 | (k->cols & 7u) << 3 | (k->rows & 7u);
+}
+
+/* Parameters and their values stay where they are once an effect is loaded, so this is done once. */
+static void quick_make(Fx *fx, FxShader *sh) {
+    sh->nquick = -1;
+    if (sh->nconst > 255) return;
+    sh->quick = calloc((size_t)sh->nconst + 1, sizeof *sh->quick); sh->rest = calloc((size_t)sh->nconst + 1, 1);
+    if (!sh->quick || !sh->rest) return;
+    int n = 0;
     for (int i = 0; i < sh->nconst; i++) {
-        FxConst *k = &sh->consts[i];
+        const FxConst *k = &sh->consts[i];
+        if (k->param < 0) continue;
+        const FxParam *p = &fx->params[k->param];
+        if (k->regset == 2 && p->val && k->count && k->count <= 256) {
+            if (k->reg > 255) return;
+            sh->quick[n++] = (FxQuick){ val_ver(p->val), tag_low(k, p), (uint8_t)k->reg, (uint8_t)i, k->count };
+        } else if (k->regset == 3 && p->states) sh->rest[sh->nrest++] = (uint8_t)i;
+    }
+    sh->nquick = n;
+}
+
+static void upload(CPU *c, Fx *fx, FxShader *sh, int direct, int known) {
+    if (!sh) return;
+    if (direct && !sh->quick) quick_make(fx, sh);
+    const int quick = direct && sh->nquick >= 0;
+    if (quick) for (const FxQuick *q = sh->quick, *e = q + sh->nquick; q < e; q++) {
+        uint64_t tag = *q->ver << 20 | q->low;
+        if (gpu_rec_const_same(sh->is_ps, q->reg, q->count, tag)) continue;
+        const FxConst *k = &sh->consts[q->i];
+        float regs[256 * 4];
+        param_regs(k, &fx->params[k->param], regs);
+        uv_scale_standin(k, regs);
+        gpu_rec_constf(sh->is_ps, k->reg, k->count, regs, tag);
+    }
+    for (int j = 0, n = quick ? sh->nrest : sh->nconst; j < n; j++) {
+        FxConst *k = &sh->consts[quick ? sh->rest[j] : j];
         if (k->param < 0) continue;
         FxParam *p = &fx->params[k->param];
         if (k->regset == 2 && p->val && k->count && k->count <= 256) {
             if (direct) {
-                /* what the registers would get depends on the value, the first register and the constant's shape */
-                uint64_t tag = *val_ver(p->val) << 20 | (k->reg & 255u) << 11 | (k->cls == 3 ? 1024u : 0) | (p->cls == 2 ? 512u : 0) | (p->cols & 7u) << 6 | (k->cols & 7u) << 3 | (k->rows & 7u);
+                uint64_t tag = *val_ver(p->val) << 20 | tag_low(k, p);
                 if (gpu_rec_const_same(sh->is_ps, k->reg, k->count, tag)) continue;
                 float regs[256 * 4];
                 param_regs(k, p, regs);
@@ -881,11 +951,11 @@ static void upload(CPU *c, Fx *fx, FxShader *sh) {
                 if (st->op == 164) {
                     if (st->kind == ST_REF && st->ref >= 0) {
                         uint32_t a[2] = { stage, fx->params[st->ref].tex };
-                        sm(c, fx, SM_TEX, 2, a);
+                        sm_new(c, fx, known, SM_TEX, 2, a);
                     }
                 } else if (st->op >= 165 && st->op <= 177) {
                     uint32_t a[3] = { stage, st->op - 164u, 0 };
-                    if (state_value(fx, st, &a[2])) sm(c, fx, SM_SAMP, 3, a);
+                    if (state_value(fx, st, &a[2])) sm_new(c, fx, known, SM_SAMP, 3, a);
                 }
             }
         }
@@ -894,23 +964,24 @@ static void upload(CPU *c, Fx *fx, FxShader *sh) {
 }
 
 static void apply_pass(CPU *c, Fx *fx, FxPass *ps, int states) {
+    const int direct = constf_direct(fx), known = mgr_known(fx);
     if (states) {
         for (uint32_t i = 0; i < ps->nstates; i++) {
             FxState *st = &ps->states[i];
             if (st->kind == ST_SHADER) {
                 uint32_t a[1] = { st->sh->obj };
-                sm(c, fx, st->sh->is_ps ? SM_PS : SM_VS, 1, a);
+                sm_new(c, fx, known, st->sh->is_ps ? SM_PS : SM_VS, 1, a);
             } else if (st->kind == ST_CONST && (st->op == 146 || st->op == 147)) {
                 uint32_t a[1] = { 0 };                        /* `PixelShader = NULL` */
-                sm(c, fx, st->op == 147 ? SM_PS : SM_VS, 1, a);
+                sm_new(c, fx, known, st->op == 147 ? SM_PS : SM_VS, 1, a);
             } else if (rs_of(st->op) >= 0) {
                 uint32_t a[2] = { (uint32_t)rs_of(st->op), 0 };
-                if (state_value(fx, st, &a[1])) sm(c, fx, SM_RS, 2, a);
+                if (state_value(fx, st, &a[1])) sm_new(c, fx, known, SM_RS, 2, a);
             }
         }
     }
-    upload(c, fx, ps->vs);
-    upload(c, fx, ps->ps);
+    upload(c, fx, ps->vs, direct, known);
+    upload(c, fx, ps->ps, direct, known);
 }
 
 /* ---- the interface ------------------------------------------------------- */

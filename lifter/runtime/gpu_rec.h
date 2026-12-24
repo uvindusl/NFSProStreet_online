@@ -121,4 +121,7 @@ int gpu_rec_enabled(void);
 void gpu_rec_constf(int is_ps, uint32_t first, uint32_t n, const float *v, uint64_t tag);
 /* whether registers first .. first + n - 1 were all last set with this tag (not 0): then setting them again is nothing */
 int gpu_rec_const_same(int is_ps, uint32_t first, uint32_t n, uint64_t tag);
+/* 1 when the device has this texture at this sampler, or this shader, already: setting it again would do nothing */
+int gpu_rec_tex_same(uint32_t sampler, uint32_t tex);
+int gpu_rec_shader_same(int is_ps, uint32_t shader);
 #endif

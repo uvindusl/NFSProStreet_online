@@ -323,13 +323,18 @@ static void need_buf(uint32_t id, uint64_t lo, uint64_t hi) {
 /* The lowest and highest index an indexed draw reads.  The vertices the game states with a draw can be the wrong ones (a
  * few small parts of its cars: 0-35 for indices 269-304), which graphics cards ignore: with those, the vertices really
  * drawn were neither sent nor copied, and black shards stood out of the cars.  Kept until the buffer is written. */
-static struct { uint32_t ib, ver, i0, n, lo, hi; } g_ir[1u << 13];
+/* Four places for each draw: with one, a third of a heavy frame's 3300 draws took each other's place every frame. */
+static struct { struct { uint32_t ib, ver, i0, n, lo, hi; } e[4]; uint32_t next; } g_irs[1u << 13];
 static int idx_range(uint32_t ib, uint32_t i0, uint32_t n, int strip, uint32_t *lo, uint32_t *hi) {
     uint32_t len, fmt, a = com_buf_data(ib, &len, &fmt);
     Obj *o = obj_get(ib, 1);
     if (!o || !a || !n) return 0;
     uint32_t big = fmt == 102, h = ((ib ^ i0 * 2654435761u) * 2654435761u ^ n * 40503u) >> 19;
-    if (g_ir[h].ib != ib || g_ir[h].ver != o->ver || g_ir[h].i0 != i0 || g_ir[h].n != (n << 1 | (uint32_t)strip)) {
+    const uint32_t ns = n << 1 | (uint32_t)strip;
+    int k = 0;
+    while (k < 4 && (g_irs[h].e[k].ib != ib || g_irs[h].e[k].i0 != i0 || g_irs[h].e[k].n != ns)) k++;
+    if (k == 4 || g_irs[h].e[k].ver != o->ver) {
+        if (k == 4) k = (int)(g_irs[h].next++ & 3u);
         uint32_t cap = len >> (big ? 2 : 1), e = i0 + n < cap ? i0 + n : cap, l = 0xFFFFFFFFu, m = 0;
         if (big) { const uint32_t *p = (const uint32_t *)(g_mem + a); for (uint32_t i = i0; i < e; i++) { if (p[i] < l) l = p[i]; if (p[i] > m) m = p[i]; } }
         else {
@@ -337,9 +342,9 @@ static int idx_range(uint32_t ib, uint32_t i0, uint32_t n, int strip, uint32_t *
             uint32_t cut = strip ? 0xFFFFu : ~0u;             /* WebGPU ends a strip there */
             for (uint32_t i = i0; i < e; i++) { uint32_t x = p[i]; if (x == cut) continue; if (x < l) l = x; if (x > m) m = x; }
         }
-        g_ir[h].ib = ib; g_ir[h].ver = o->ver; g_ir[h].i0 = i0; g_ir[h].n = n << 1 | (uint32_t)strip; g_ir[h].lo = l; g_ir[h].hi = m;
+        g_irs[h].e[k].ib = ib; g_irs[h].e[k].ver = o->ver; g_irs[h].e[k].i0 = i0; g_irs[h].e[k].n = ns; g_irs[h].e[k].lo = l; g_irs[h].e[k].hi = m;
     }
-    *lo = g_ir[h].lo; *hi = g_ir[h].hi;
+    *lo = g_irs[h].e[k].lo; *hi = g_irs[h].e[k].hi;
     return *lo <= *hi;
 }
 
@@ -435,6 +440,8 @@ int gpu_rec_const_same(int is_ps, uint32_t first, uint32_t n, uint64_t tag) {
 #endif
     return 1;
 }
+int gpu_rec_tex_same(uint32_t sampler, uint32_t tex) { int s = samp_index(sampler); return s >= 0 && S.tex[s] == tex; }
+int gpu_rec_shader_same(int is_ps, uint32_t shader) { return (is_ps ? S.ps : S.vs) == shader; }
 void gpu_rec_constf(int is_ps, uint32_t first, uint32_t n, const float *v, uint64_t tag) {
     uint32_t max = is_ps ? 224 : 256;
     if (first >= max || n > max - first || !n) return;
