@@ -243,9 +243,9 @@ export class Player {
   // frames submitted and not yet done on the GPU: the player waits at 2.  Without the wait a slow GPU (SwiftShader
   // on a race) fell behind without bound, and the queued work and upload staging took the GPU process to gigabytes.
   private inFlight = 0;
-  /** a frame was shown that the screen has not taken yet (cleared at each refresh): the next waits, since a frame drawn
-   * over it would never be seen and the GPU's queue would fill with such frames */
-  shown = false; private waiting = false; pace = true;
+  /** a frame was shown that the screen has not taken yet. With `pace` the next waits, since a frame drawn over it would
+   * never be seen and the GPU's queue would fill with such frames: the page then clears `shown` at each refresh */
+  shown = false; private waiting = false; pace = false;
   /** multisampled targets are drawn with one sample all the same (for measuring; set before the first command) */
   noAA = false;
   private texScratch = new Uint8Array(0);
