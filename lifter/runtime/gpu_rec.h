@@ -44,7 +44,7 @@ enum {
     GR_SURF         = 12,  /* id, parent texture (0: none), index in it, w, h, d3dfmt, usage (1 render target, 2 depth,
                             * 4 the device's back buffer) */
     GR_BUF          = 13,  /* id, kind (0 vertex, 1 index), bytes, format (FVF, or D3DFMT_INDEX16 101 / INDEX32 102) */
-    GR_BUF_DATA     = 14,  /* id, offset, bytes; then the bytes (padded to 4) */
+    GR_BUF_DATA     = 14,  /* id, offset, bytes, 0; then the bytes (8-aligned in the ring) */
     GR_DECL         = 15,  /* id, elements; then 8 bytes each: D3DVERTEXELEMENT9 {u16 stream, u16 offset, u8 type,
                             * u8 method, u8 usage, u8 usage index} */
     GR_SHADER       = 16,  /* id, kind (0 vertex, 1 pixel), bytecode bytes, WGSL bytes, error bytes, then sh_wgsl.h
@@ -79,7 +79,8 @@ enum {
     /* work */
     GR_CLEAR        = 50,  /* flags (D3DCLEAR_*), colour (ARGB), z (f32), stencil, rects; then rects * {l, t, r, b} */
     GR_DRAW         = 51,  /* primitive type, start vertex, primitives */
-    GR_DRAW_INDEXED = 52,  /* primitive type, base vertex (i32), min index, vertices, start index, primitives */
+    GR_DRAW_INDEXED = 52,  /* primitive type, base vertex (i32), min index, vertices (these two from the indices, not as
+                            * the game states them), start index, primitives */
     GR_DRAW_UP      = 53,  /* primitive type, primitives, stride, bytes; then the vertices (padded to 4) */
     GR_DRAW_IUP     = 54,  /* primitive type, min index, vertices, primitives, index format (101/102), stride,
                             * index bytes, vertex bytes; then the indices (padded to 4), then the vertices */
@@ -116,4 +117,11 @@ _Static_assert(sizeof(GrCtl) == 64, "GrCtl");
 struct CPU;
 void gpu_rec_call(struct CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r);
 int gpu_rec_enabled(void);
+/* SetVertexShaderConstantF (is_ps 0) or SetPixelShaderConstantF, from the runtime itself (d3dx_effect.c) */
+void gpu_rec_constf(int is_ps, uint32_t first, uint32_t n, const float *v, uint64_t tag);
+/* whether registers first .. first + n - 1 were all last set with this tag (not 0): then setting them again is nothing */
+int gpu_rec_const_same(int is_ps, uint32_t first, uint32_t n, uint64_t tag);
+/* 1 when the device has this texture at this sampler, or this shader, already: setting it again would do nothing */
+int gpu_rec_tex_same(uint32_t sampler, uint32_t tex);
+int gpu_rec_shader_same(int is_ps, uint32_t shader);
 #endif

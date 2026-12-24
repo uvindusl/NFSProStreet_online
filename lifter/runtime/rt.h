@@ -70,6 +70,11 @@ typedef struct { uint32_t kind, a, b, c; } RtLog;
 extern RtLog g_rtlog[RTLOG_SIZE];
 extern uint64_t g_rtlog_n;
 void rtlog(uint32_t kind, uint32_t a, uint32_t b, uint32_t c);
+/* 1 once no debugging check is asked for (PROSTREET_WATCH_VAL, PROSTREET_CANARY, PROSTREET_ATTR_GUARD, PROSTREET_RTLOG):
+ * the checks that every indirect call, import and COM method would make are then skipped with one test. */
+extern int g_dbg_off;
+void rt_watch_check(CPU *c, const char *what, uint32_t detail);
+#define RT_WATCH_CHECK(c_, what_, detail_) do { if (!g_dbg_off) rt_watch_check((c_), (what_), (detail_)); } while (0)
 void rtlog_dump(int n);
 /* guest CPUs, for PROSTREET_WATCHDOG's per-thread report (boot.c) */
 void rt_cpu_register(CPU *c);

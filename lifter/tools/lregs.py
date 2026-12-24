@@ -47,12 +47,19 @@ _SITES = [('call',  re.compile(r'\bsub_([0-9a-f]{8})\(c\);')),
           ('cpuid', re.compile(r'\bcpuid_shim\(c\);')),
           ('all',   re.compile(r'\bguest_hook\(c, [^;]*?\);')),
           ('all',   re.compile(r'\bunsupported_insn\(c, ?0x[0-9a-f]+u, ?"[^"]*"\);')),
+          # the check after a call that the callee came back to it (CALLCHK=1): its slow path runs guest code
+          ('chk',   re.compile(r'\bCALLCHK\(c, [^;]*?\);')),
+          # SecuROM's obfuscated call goes on in another function (PUSHRET=1), which may read the flags
+          ('push',  re.compile(r'\bPUSHRET_CONT\(c, [^;]*?\);')),
+          ('hret',  re.compile(r'\bif \(guest_hook_ret\(c, [^;]*?\)\) return;')),
           ('ret',   re.compile(r'\breturn;'))]
 _EFGET = re.compile(r'\beflags_get\(c\)')
 _EFSET = re.compile(r'\beflags_set\(c, ?([^;]*?)\);')
 # writes: assignment and compound assignment, ++/--, the stack and flag macros
 _WRITE = re.compile(r'\b_r_([a-z]{2,3})\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)')
 _INCDEC = re.compile(r'(?:\b_r_([a-z]{2,3})\s*(?:\+\+|--))|(?:(?:\+\+|--)\s*_r_([a-z]{2,3})\b)')
+# popad pops into the registers themselves
+_POPW = re.compile(r'\bPOP32\(_r_([a-z]{3})\)')
 _ESPW = re.compile(r'\b(?:PUSH32|POP32)\(')
 _FLAGW = re.compile(r'\b(?:FLAGS_[A-Z]+_M|SETZSP_M|SETZSP|FCOMI|LR_EFLAGS_SET)\(')
 # cpu.h FTOL2_INL (the CRT's _ftol2 in place, lift option FTOL2INL): eax, ecx, edx, esp and flags
@@ -104,6 +111,8 @@ def transform(code, live_in=None, flags_out=None):
     j = 0
     while (j := body.find('DISPATCH_TAIL(c,', j)) >= 0:
         k = _tail_end(body, j); sites.append((j, k, 'tail', None)); j = k
+    hr = [(a, b) for (a, b, k, _m) in sites if k == 'hret']
+    sites = [x for x in sites if x[2] != 'ret' or not any(a <= x[0] < b for a, b in hr)]
     sites.sort(key=lambda x: x[0])
     unc = [not cond_at(a) for (a, _b, _k, _m) in sites]
     ev = [(a, 2, 'site', i) for i, (a, _b, _k, _m) in enumerate(sites)]
@@ -114,6 +123,7 @@ def transform(code, live_in=None, flags_out=None):
         elif r in FLG: ev.append((mm.start(), 1, 'w', FBIT))
     ev += [(mm.start(), 1, 'w', GBIT[g]) for mm in _INCDEC.finditer(body) for g in mm.groups() if g in GBIT]
     ev += [(mm.start(), 1, 'w', GBIT['esp']) for mm in _ESPW.finditer(body)]
+    ev += [(mm.start(), 1, 'w', GBIT[mm.group(1)]) for mm in _POPW.finditer(body)]
     ev += [(mm.start(), 1, 'w', FBIT) for mm in _FLAGW.finditer(body)]
     ev += [(mm.start(), 1, 'w', GBIT['eax'] | GBIT['ecx'] | GBIT['edx'] | GBIT['esp'] | FBIT) for mm in _FTOL2W.finditer(body)]
     ev += [(mm.start(), 3, 'goto', (mm.group(1), not cond_at(mm.start()))) for mm in _GOTO.finditer(body)]
@@ -139,7 +149,9 @@ def transform(code, live_in=None, flags_out=None):
             else:
                 at[arg] = cur
                 k = sites[arg][2]
-                if k in ('call', 'icall', 'all'): cur = 0          # stored, then reloaded
+                if k in ('call', 'icall', 'all', 'hret'): cur = 0  # stored, then reloaded
+                elif k == 'chk': cur = 0                            # (follows a call)
+                elif k == 'push': pass                              # taken: does not come back; else as it was
                 elif k == 'cpuid': cur &= ~GMASK
                 elif unc[arg]: cur = None                           # ret, tail
         if not changed: break
@@ -154,9 +166,12 @@ def transform(code, live_in=None, flags_out=None):
         if kind == 'call':
             st = store(d, live_in is None or live_in.get(int(mm.group(1), 16), 0))
             rep = f'{body[a:b]} LR_FG; LR_FF;'
-        elif kind == 'icall': st = store(d, False); rep = f'{body[a:b]} LR_FG; LR_FF;'
+        elif kind == 'icall': st = store(d, live_in is None); rep = f'{body[a:b]} LR_FG; LR_FF;'
         elif kind == 'cpuid': st = store(d, False); rep = f'{body[a:b]} LR_FG;'
         elif kind == 'all':   st = store(d, True);  rep = f'{body[a:b]} LR_FG; LR_FF;'
+        elif kind == 'chk':   st = store(d, True);  rep = body[a:b].replace('CALLCHK(', 'CALLCHK_LR(')
+        elif kind == 'push':  st = store(d, True);  rep = f'{body[a:b]} return;'
+        elif kind == 'hret':  st = store(d, True);  rep = f'{body[a:b]} LR_FG; LR_FF;'
         elif kind == 'ret':   st = store(d, ret_f); rep = 'return;'
         else:                 st = store(d, True);  rep = body[a:b].rstrip(';')
         out += [body[last:a], '{ ', st + ' ' if st else '', rep, ' }']; last = b

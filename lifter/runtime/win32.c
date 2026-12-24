@@ -728,6 +728,7 @@ static struct { const char *name; uint32_t def; } const k_reg_defaults[] = {
     { "g_WorldLodLevel", 2 },
     { "g_WorldFXLevel", 3 },
     { "g_TextureFiltering", 2 },
+    { "g_FSAALevel", 2 },
     { "g_ShaderDetailLevel", 3 },
     { "g_ShadowEnable", 1 },
     { "g_SmokeEnable", 1 },
@@ -847,6 +848,7 @@ static void reg_set(const char *name, uint32_t v) {
 static const struct { const char *name; uint32_t off, def; int capped; } k_gfx[] = {
     { "g_CarDamageDetail",   0x60, 2, 1 },   /* Off, Low, High */
     { "g_TextureFiltering",  0x50, 2, 1 },   /* Bilinear, Trilinear, Anisotropic */
+    { "g_FSAALevel",         0x48, 2, 1 },   /* Anti Aliasing: Off, 2X, 4X (the page draws both with 4 samples) */
     { "g_WorldLodLevel",     0x2c, 2, 0 },   /* High world detail: keeps sky dome rendering */
     { "g_WorldFXLevel",      0x34, 3, 0 },   /* High world FX: required for sky dome/clouds (motion blur is disabled in d3dx_effect.c) */
     { "g_CarEffects",        0x38, 1, 0 },   /* Medium car effects: avoids 6-face cubemap re-render every frame */
@@ -858,6 +860,13 @@ static const struct { const char *name; uint32_t off, def; int capped; } k_gfx[]
     { "ps_gfx_54",           0x54, 1, 0 },
     { "ps_gfx_5c",           0x5c, 2, 0 },
 };
+/* The anti-aliasing level the player chose (0 Off, 1 2X, 2 4X): the device is made before the settings are
+ * applied, so CreateDevice asks here. */
+uint32_t gfx_fsaa_level(void) {
+    const char *e = getenv("PROSTREET_GFX_PREFS");
+    uint32_t v;
+    return (e && *e == '0') || !reg_get("g_FSAALevel", &v) || v > 2u ? 0 : v;
+}
 void gfx_prefs_tick(long frame) {
     static int state = -1;              /* -1 not read, 0 off, 1 waiting, 2 applied */
     static uint32_t last[sizeof k_gfx / sizeof k_gfx[0]];
@@ -874,12 +883,13 @@ void gfx_prefs_tick(long frame) {
         for (int i = 0; i < n; i++) {
             uint32_t v, max = MR32(lim + k_gfx[i].off);
             if (!reg_get(k_gfx[i].name, &v)) v = k_gfx[i].def;
+            { const char *e = getenv(k_gfx[i].name); if (e && *e) v = (uint32_t)atoi(e); }   /* for this run only (benchmarks) */
             if (k_gfx[i].capped && v > max) v = max;
             if (v > 16u) v = k_gfx[i].def;
             MR32(set + k_gfx[i].off) = last[i] = v;
         }
-        fprintf(stderr, "gfx: options applied (car damage %u, texture filtering %u, world detail %u, world fx %u, car effects %u)\n",
-                last[0], last[1], last[2], last[3], last[4]);
+        fprintf(stderr, "gfx: options applied (car damage %u, texture filtering %u, anti-aliasing %u, world detail %u, world fx %u, car effects %u)\n",
+                last[0], last[1], last[2], last[3], last[4], last[5]);
         state = 2;
         return;
     }
@@ -1510,6 +1520,114 @@ static uint32_t call_guest(CPU *c, uint32_t fn, int nargs, const uint32_t *args)
     return ret;
 }
 
+/* The call's name against a literal.  The dispatcher below is one long chain of these, and calling strcmp for each took
+ * 35-43% of the game threads in a browser profile: the length (the name's taken once per call, the literal's known
+ * when compiling) rules nearly every branch out without a call. */
+#define IMP(lit) (nl == sizeof(lit) - 1 && !__builtin_memcmp(n, lit, sizeof(lit) - 1))
+
+/* The imports the game calls thousands of times a frame, found by number instead of by the chain below, which the
+ * matrix functions stood near the end of: 10% of the drawing thread in a race went on walking to them.  Each does what
+ * its branch in the chain does. */
+enum { HOT_UNREAD = 0, HOT_NONE, HOT_MULT, HOT_TRANSPOSE, HOT_MUL, HOT_VEC4, HOT_MEMCPY, HOT_MEMMOVE, HOT_MEMSET, HOT_ENTER,
+       HOT_LEAVE, HOT_TLSGET, HOT_TID, HOT_XCHG, HOT_XADD, HOT_CMPXCHG, HOT_INC, HOT_DEC, HOT_QPC, HOT_SQRT, HOT_SIN, HOT_COS, HOT_SLEEPEX };
+static uint8_t g_hot[1024];
+static int hot_kind(uint32_t idx, const char *n) {
+    static const struct { const char *nm; int kind; } k[] = {
+        { "D3DXMatrixMultiplyTranspose", HOT_MULT }, { "D3DXMatrixTranspose", HOT_TRANSPOSE }, { "D3DXMatrixMultiply", HOT_MUL },
+        { "D3DXVec4Transform", HOT_VEC4 }, { "memcpy", HOT_MEMCPY }, { "memmove", HOT_MEMMOVE }, { "memset", HOT_MEMSET },
+        { "EnterCriticalSection", HOT_ENTER }, { "LeaveCriticalSection", HOT_LEAVE }, { "TlsGetValue", HOT_TLSGET },
+        { "GetCurrentThreadId", HOT_TID }, { "InterlockedExchange", HOT_XCHG }, { "InterlockedExchangeAdd", HOT_XADD },
+        { "InterlockedCompareExchange", HOT_CMPXCHG }, { "InterlockedIncrement", HOT_INC }, { "InterlockedDecrement", HOT_DEC },
+        { "QueryPerformanceCounter", HOT_QPC }, { "_CIsqrt", HOT_SQRT }, { "_CIsin", HOT_SIN }, { "_CIcos", HOT_COS }, { "SleepEx", HOT_SLEEPEX },
+    };
+    if (idx >= sizeof g_hot) return HOT_NONE;
+    int h = HOT_NONE;
+    if (!g_trace) for (unsigned i = 0; i < sizeof k / sizeof *k; i++) if (!strcmp(n, k[i].nm)) h = k[i].kind;
+    g_hot[idx] = (uint8_t)h;
+    return h;
+}
+/* The game's main thread waits for the drawing thread at the end of each frame by calling SleepEx(0) until the word at
+ * FRAME_BUSY is no longer 1 (sub_004b0340), which kept a processor core busy for half of the time.  It sleeps on the word
+ * instead, and is woken by the drawing thread's next call after it clears the word (sub_004b0100 reads the clock); at the
+ * latest it looks again after 1 ms.  The drawing thread waited for its next frame in the same way, for the word to be
+ * 1 (sub_004b0100): it is woken by the first import the main thread calls after setting it, or looks again after
+ * 0.25 ms (the loop also watches for the end of the game).  PROSTREET_SPIN=1 waits as the game does. */
+#define FRAME_BUSY 0x00bfc020u
+static int g_draw_asleep;
+static int frame_sleep(const CPU *c) {
+#ifdef __wasm__
+    static int spin = -1;
+    if (c->eip != 0x0090489fu) return 0;
+    const uint32_t from = MR32(c->esp + 8);
+    if (from != 0x004b0393u && from != 0x004b01c1u) return 0;
+    if (spin < 0) { const char *e = getenv("PROSTREET_SPIN"); spin = e && *e == '1'; }
+    if (spin) return 0;
+    if (from == 0x004b01c1u) {
+        __atomic_store_n(&g_draw_asleep, 1, __ATOMIC_SEQ_CST);
+        __builtin_wasm_memory_atomic_wait32((int *)(g_mem + FRAME_BUSY), 0, 250 * 1000);
+        __atomic_store_n(&g_draw_asleep, 0, __ATOMIC_SEQ_CST);
+    } else __builtin_wasm_memory_atomic_wait32((int *)(g_mem + FRAME_BUSY), 1, 1000 * 1000);
+    return 1;
+#else
+    return 0;
+#endif
+}
+static inline void frame_wake(const CPU *c) {
+#ifdef __wasm__
+    if (c->eip == 0x004b0266u) __builtin_wasm_memory_atomic_notify((int *)(g_mem + FRAME_BUSY), 1u << 30);
+#endif
+}
+static inline void draw_wake(void) {
+#ifdef __wasm__
+    if (__builtin_expect(__atomic_load_n(&g_draw_asleep, __ATOMIC_RELAXED), 0) && MR32(FRAME_BUSY) == 1) {
+        __atomic_store_n(&g_draw_asleep, 0, __ATOMIC_SEQ_CST);
+        __builtin_wasm_memory_atomic_notify((int *)(g_mem + FRAME_BUSY), 1u << 30);
+    }
+#endif
+}
+#define GF(a) ((void *)(uintptr_t)(g_mem + (a)))
+/* 1 if it was one of them, with *ret set */
+static inline int win32_hot(CPU *c, int kind, uint32_t *ret) {
+    uint32_t r = 0;
+    pthread_mutex_t *m;
+    switch (kind) {
+    case HOT_MULT: r = A(0); D3DXMatrixMultiplyTranspose(GF(r), GF(A(1)), GF(A(2))); break;
+    case HOT_TRANSPOSE: r = A(0); D3DXMatrixTranspose(GF(r), GF(A(1))); break;
+    case HOT_MUL: r = A(0); D3DXMatrixMultiply(GF(r), GF(A(1)), GF(A(2))); break;
+    case HOT_VEC4: r = A(0); D3DXVec4Transform(GF(r), GF(A(1)), GF(A(2))); break;
+    case HOT_MEMCPY: r = A(0); memcpy(g_mem + r, g_mem + A(1), A(2)); break;
+    case HOT_MEMMOVE: r = A(0); memmove(g_mem + r, g_mem + A(1), A(2)); break;
+    case HOT_MEMSET: r = A(0); memset(g_mem + r, (int)A(1), A(2)); break;
+    case HOT_ENTER: m = A(0) ? cs_get(A(0)) : NULL; if (m) pthread_mutex_lock(m); break;
+    case HOT_LEAVE: m = A(0) ? cs_get(A(0)) : NULL; if (m) pthread_mutex_unlock(m); break;
+    case HOT_TLSGET: { uint32_t s = tls_slot(c, A(0)); r = s ? MR32(s) : 0; break; }
+    case HOT_TID: r = (uint32_t)(uintptr_t)pthread_self(); break;
+    case HOT_XCHG: r = __atomic_exchange_n((uint32_t *)(g_mem + A(0)), A(1), __ATOMIC_SEQ_CST); break;
+    case HOT_XADD: r = __atomic_fetch_add((uint32_t *)(g_mem + A(0)), A(1), __ATOMIC_SEQ_CST); break;
+    case HOT_CMPXCHG:
+        r = A(2);
+        __atomic_compare_exchange_n((uint32_t *)(g_mem + A(0)), &r, A(1), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        break;
+    case HOT_INC: r = __atomic_add_fetch((uint32_t *)(g_mem + A(0)), 1u, __ATOMIC_SEQ_CST); break;
+    case HOT_DEC: r = __atomic_sub_fetch((uint32_t *)(g_mem + A(0)), 1u, __ATOMIC_SEQ_CST); break;
+    case HOT_SLEEPEX: if (A(0)) return 0; if (!frame_sleep(c)) sched_yield(); break;
+    case HOT_QPC: {
+        frame_wake(c);
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t v = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100ull;
+        if (A(0)) { MR32(A(0)) = (uint32_t)v; MR32(A(0) + 4) = (uint32_t)(v >> 32); }
+        r = 1;
+        break; }
+    case HOT_SQRT: ST(0) = sqrt(ST(0)); break;
+    case HOT_SIN: ST(0) = sin(ST(0)); break;
+    case HOT_COS: ST(0) = cos(ST(0)); break;
+    default: return 0;
+    }
+    *ret = r;
+    return 1;
+}
+
 int win32_call(CPU *c, uint32_t idx) {
     if (idx >= g_imp_count) return 0;
     const ImpEnt *e = &g_imp[idx];
@@ -1517,7 +1635,19 @@ int win32_call(CPU *c, uint32_t idx) {
 
     POP32(c->eip);                 /* the caller's return address */
     const uint32_t ret_eip = c->eip;
-    g_calls[idx]++;
+    if (!g_dbg_off) g_calls[idx]++;     /* (counted only when debugging: the busy threads shared its cache lines) */
+    draw_wake();
+    if (g_dbg_off) {
+        int kind = idx < sizeof g_hot ? g_hot[idx] : HOT_NONE;
+        uint32_t hr;
+        if (kind == HOT_UNREAD) kind = hot_kind(idx, n);
+        if (kind != HOT_NONE && win32_hot(c, kind, &hr)) {
+            c->eax = hr;
+            c->esp += 4u * (uint32_t)e->nargs;
+            return 1;
+        }
+    }
+    const size_t nl = __builtin_strlen(n);
     if (g_trace && g_trace_n < 20000) {
         fprintf(stderr, "  [%5u] %-14s %-40s ret=%08x a0=%08x a1=%08x\n",
                 ++g_trace_n, e->dll, n, c->eip,
@@ -1529,9 +1659,9 @@ int win32_call(CPU *c, uint32_t idx) {
     {
         static uint32_t wva; static int wread;
         if (!wread) { const char *v = getenv("PROSTREET_WATCH_VAL"); wva = v ? (uint32_t)strtoul(v, NULL, 16) : 0; wread = 1; }
-        if (wva && (!strncmp(n, "mem", 3) || str_eq(n, "ReadFile") || str_eq(n, "fread"))) {
-            uint32_t dst = str_eq(n, "ReadFile") ? A(1) : A(0);
-            uint32_t len = str_eq(n, "fread") ? A(1) * A(2) : A(2);
+        if (wva && (!strncmp(n, "mem", 3) || IMP("ReadFile") || IMP("fread"))) {
+            uint32_t dst = IMP("ReadFile") ? A(1) : A(0);
+            uint32_t len = IMP("fread") ? A(1) * A(2) : A(2);
             if (wva >= dst && wva - dst < len) {
                 fprintf(stderr, "\n[watch] %s(dst=%08x, a1=%08x, len=%08x) covers %08x, ret=%08x esp=%08x\n",
                         n, dst, A(1), len, wva, c->eip, c->esp);
@@ -1544,19 +1674,19 @@ int win32_call(CPU *c, uint32_t idx) {
     int handled = 1;
 
     /* ---- CRT startup ------------------------------------------------ */
-    if (str_eq(n, "__set_app_type")) {
+    if (IMP("__set_app_type")) {
         r = 0;
-    } else if (str_eq(n, "__setusermatherr")) {
+    } else if (IMP("__setusermatherr")) {
         r = 0;
-    } else if (str_eq(n, "_configthreadlocale")) {
+    } else if (IMP("_configthreadlocale")) {
         r = 0;
-    } else if (str_eq(n, "_encode_pointer") || str_eq(n, "_decode_pointer")) {
+    } else if (IMP("_encode_pointer") || IMP("_decode_pointer")) {
         r = A(0);
-    } else if (str_eq(n, "__p__fmode")) {
+    } else if (IMP("__p__fmode")) {
         r = CR_FMODE;
-    } else if (str_eq(n, "__p__commode")) {
+    } else if (IMP("__p__commode")) {
         r = CR_COMMODE;
-    } else if (str_eq(n, "_initterm") || str_eq(n, "_initterm_e")) {
+    } else if (IMP("_initterm") || IMP("_initterm_e")) {
         uint32_t begin = A(0), end = A(1);
         uint32_t cnt = 0;
         uint32_t slots = (end > begin) ? (end - begin) / 4u : 0;
@@ -1574,7 +1704,7 @@ int win32_call(CPU *c, uint32_t idx) {
         }
         fprintf(stderr, "  %s(%08x,%08x): %u/%u constructors ran\n", n, begin, end, cnt, slots);
         r = 0;
-    } else if (str_eq(n, "__getmainargs")) {
+    } else if (IMP("__getmainargs")) {
         uint32_t argc = A(0), argv = A(1), envp = A(2), si = A(4);
         static const char *nm = "nfsps.exe";
         uint32_t s = gh_guest_str(nm);
@@ -1588,37 +1718,37 @@ int win32_call(CPU *c, uint32_t idx) {
         if (si) { mem_commit(si, 0x40); MR32(si) = 0; }   /* newmode = 0 */
         fprintf(stderr, "  __getmainargs: argc=1 argv=%08x\n", av);
         r = 0;
-    } else if (str_eq(n, "_amsg_exit")) {
+    } else if (IMP("_amsg_exit")) {
         fprintf(stderr, "\n*** _amsg_exit(%u)\n", A(0));
         guest_exit(255);
-    } else if (str_eq(n, "_XcptFilter")) {
+    } else if (IMP("_XcptFilter")) {
         r = 0;
-    } else if (str_eq(n, "_except_handler4_common")) {
+    } else if (IMP("_except_handler4_common")) {
         /* MSVC's x64 / IA64 establisher; the game never installs it. */
         r = 1;  /* ExceptionContinueSearch */
-    } else if (str_eq(n, "__CxxFrameHandler3")) {
+    } else if (IMP("__CxxFrameHandler3")) {
         r = 1;
-    } else if (str_eq(n, "_crt_debugger_hook")) {
+    } else if (IMP("_crt_debugger_hook")) {
         r = 0;
-    } else if (str_eq(n, "_invoke_watson") || str_eq(n, "_purecall")) {
+    } else if (IMP("_invoke_watson") || IMP("_purecall")) {
         fprintf(stderr, "\n*** %s called\n", n);
         guest_exit(255);
-    } else if (str_eq(n, "_invalid_parameter_noinfo")) {
+    } else if (IMP("_invalid_parameter_noinfo")) {
         r = 0;
-    } else if (str_eq(n, "_controlfp_s") || str_eq(n, "_control87") || str_eq(n, "_controlfp")) {
+    } else if (IMP("_controlfp_s") || IMP("_control87") || IMP("_controlfp")) {
         r = 0;
-    } else if (str_eq(n, "_onexit") || str_eq(n, "__dllonexit")) {
+    } else if (IMP("_onexit") || IMP("__dllonexit")) {
         r = A(0);
-    } else if (str_eq(n, "_lock") || str_eq(n, "_unlock")) {
+    } else if (IMP("_lock") || IMP("_unlock")) {
         r = 0;
-    } else if (str_eq(n, "?terminate@@YAXXZ")) {
+    } else if (IMP("?terminate@@YAXXZ")) {
         fprintf(stderr, "\n*** std::terminate\n");
         guest_exit(255);
-    } else if (str_eq(n, "exit") || str_eq(n, "_exit") || str_eq(n, "_cexit") || str_eq(n, "_c_exit")) {
+    } else if (IMP("exit") || IMP("_exit") || IMP("_cexit") || IMP("_c_exit")) {
         int code = (int)A(0);
         fprintf(stderr, "\n*** guest %s(%d)\n", n, code);
         guest_exit(code);
-    } else if (str_eq(n, "TerminateProcess") || str_eq(n, "ExitProcess")) {
+    } else if (IMP("TerminateProcess") || IMP("ExitProcess")) {
         fprintf(stderr, "\n*** guest %s(%d)\n", n, (int)A(1));
         if ((uint32_t)A(1) == 0xC0000409u) {
             uint32_t fault_addr = MR32(0xb33b98u);
@@ -1650,116 +1780,116 @@ int win32_call(CPU *c, uint32_t idx) {
         guest_exit((int)A(1));
 
     /* ---- heap -------------------------------------------------------- */
-    } else if (str_eq(n, "GetProcessHeap")) {
+    } else if (IMP("GetProcessHeap")) {
         r = 0x00010001u;
-    } else if (str_eq(n, "HeapCreate")) {
+    } else if (IMP("HeapCreate")) {
         r = 0x00010002u;
-    } else if (str_eq(n, "HeapDestroy")) {
+    } else if (IMP("HeapDestroy")) {
         r = 1;
-    } else if (str_eq(n, "HeapAlloc")) {
+    } else if (IMP("HeapAlloc")) {
         r = gh_alloc(A(2), (A(1) & 8u) != 0, 16);
-    } else if (str_eq(n, "HeapFree")) {
+    } else if (IMP("HeapFree")) {
         gh_free(A(2));
         r = 1;
-    } else if (str_eq(n, "HeapReAlloc")) {
+    } else if (IMP("HeapReAlloc")) {
         r = gh_realloc(A(2), A(3));
-    } else if (str_eq(n, "HeapSize")) {
+    } else if (IMP("HeapSize")) {
         r = gh_usize(A(2));
-    } else if (str_eq(n, "VirtualAlloc")) {
+    } else if (IMP("VirtualAlloc")) {
         r = va_alloc(A(0), A(1));
-    } else if (str_eq(n, "VirtualFree")) {
+    } else if (IMP("VirtualFree")) {
         r = 1;
-    } else if (str_eq(n, "VirtualProtect")) {
+    } else if (IMP("VirtualProtect")) {
         if (A(3)) MR32(A(3)) = 0x40;
         r = 1;
 
     /* ---- memory / strings (cdecl) ----------------------------------- */
-    } else if (str_eq(n, "malloc")) {
+    } else if (IMP("malloc")) {
         r = gh_alloc(A(0), 0, 16);
-    } else if (str_eq(n, "calloc")) {
+    } else if (IMP("calloc")) {
         uint32_t cnt = A(0), sz = A(1);
         r = gh_alloc(cnt * sz, 1, 16);
-    } else if (str_eq(n, "free")) {
+    } else if (IMP("free")) {
         gh_free(A(0));
         r = 0;
-    } else if (str_eq(n, "realloc")) {
+    } else if (IMP("realloc")) {
         r = gh_realloc(A(0), A(1));
-    } else if (str_eq(n, "_aligned_malloc")) {
+    } else if (IMP("_aligned_malloc")) {
         r = gh_alloc(A(0), 0, A(1));
-    } else if (str_eq(n, "_aligned_free")) {
+    } else if (IMP("_aligned_free")) {
         gh_free(A(0));
         r = 0;
-    } else if (str_eq(n, "memcpy")) {
+    } else if (IMP("memcpy")) {
         memcpy(g_mem + A(0), g_mem + A(1), A(2)); r = A(0);
-    } else if (str_eq(n, "memmove")) {
+    } else if (IMP("memmove")) {
         memmove(g_mem + A(0), g_mem + A(1), A(2)); r = A(0);
-    } else if (str_eq(n, "memset")) {
+    } else if (IMP("memset")) {
         memset(g_mem + A(0), (int)A(1), A(2)); r = A(0);
-    } else if (str_eq(n, "memcmp")) {
+    } else if (IMP("memcmp")) {
         r = (uint32_t)memcmp(g_mem + A(0), g_mem + A(1), A(2));
-    } else if (str_eq(n, "memcpy_s")) {
+    } else if (IMP("memcpy_s")) {
         if (A(1) < A(3)) { r = 34; }
         else { memcpy(g_mem + A(0), g_mem + A(2), A(3)); r = 0; }
-    } else if (str_eq(n, "memmove_s")) {
+    } else if (IMP("memmove_s")) {
         if (A(1) < A(3)) { r = 34; }
         else { memmove(g_mem + A(0), g_mem + A(2), A(3)); r = 0; }
-    } else if (str_eq(n, "strlen")) {
+    } else if (IMP("strlen")) {
         r = (uint32_t)strlen(gs(A(0)));
-    } else if (str_eq(n, "strcpy")) {
+    } else if (IMP("strcpy")) {
         strcpy(((char *)(g_mem + A(0))), gs(A(1))); r = A(0);
-    } else if (str_eq(n, "strncpy")) {
+    } else if (IMP("strncpy")) {
         strncpy(((char *)(g_mem + A(0))), gs(A(1)), A(2)); r = A(0);
-    } else if (str_eq(n, "strcpy_s")) {
+    } else if (IMP("strcpy_s")) {
         const char *s = gs(A(2));
         if (A(1) <= strlen(s)) r = 34;
         else { strcpy(((char *)(g_mem + A(0))), s); r = 0; }
-    } else if (str_eq(n, "strncpy_s")) {
+    } else if (IMP("strncpy_s")) {
         const char *s = gs(A(2));
         uint32_t n = A(3);
         if (A(1) <= (n < strlen(s) ? n : strlen(s))) r = 34;
         else { strncpy(((char *)(g_mem + A(0))), s, n); g_mem[A(0) + n] = 0; r = 0; }
-    } else if (str_eq(n, "strcat")) {
+    } else if (IMP("strcat")) {
         strcat(((char *)(g_mem + A(0))), gs(A(1))); r = A(0);
-    } else if (str_eq(n, "strncat")) {
+    } else if (IMP("strncat")) {
         strncat(((char *)(g_mem + A(0))), gs(A(1)), A(2)); r = A(0);
-    } else if (str_eq(n, "strcmp")) {
+    } else if (IMP("strcmp")) {
         r = (uint32_t)strcmp(gs(A(0)), gs(A(1)));
-    } else if (str_eq(n, "strncmp")) {
+    } else if (IMP("strncmp")) {
         r = (uint32_t)strncmp(gs(A(0)), gs(A(1)), A(2));
-    } else if (str_eq(n, "_stricmp")) {
+    } else if (IMP("_stricmp")) {
         r = (uint32_t)strcasecmp(gs(A(0)), gs(A(1)));
-    } else if (str_eq(n, "_strnicmp")) {
+    } else if (IMP("_strnicmp")) {
         r = (uint32_t)strncasecmp(gs(A(0)), gs(A(1)), A(2));
-    } else if (str_eq(n, "strchr")) {
+    } else if (IMP("strchr")) {
         const char *p = strchr(gs(A(0)), (int)A(1));
         r = p ? (uint32_t)((uintptr_t)p - (uintptr_t)g_mem) : 0;
-    } else if (str_eq(n, "strrchr")) {
+    } else if (IMP("strrchr")) {
         const char *p = strrchr(gs(A(0)), (int)A(1));
         r = p ? (uint32_t)((uintptr_t)p - (uintptr_t)g_mem) : 0;
-    } else if (str_eq(n, "strstr")) {
+    } else if (IMP("strstr")) {
         const char *p = strstr(gs(A(0)), gs(A(1)));
         r = p ? (uint32_t)((uintptr_t)p - (uintptr_t)g_mem) : 0;
-    } else if (str_eq(n, "strcspn")) {
+    } else if (IMP("strcspn")) {
         r = (uint32_t)strcspn(gs(A(0)), gs(A(1)));
-    } else if (str_eq(n, "strpbrk")) {
+    } else if (IMP("strpbrk")) {
         const char *p = strpbrk(gs(A(0)), gs(A(1)));
         r = p ? (uint32_t)((uintptr_t)p - (uintptr_t)g_mem) : 0;
-    } else if (str_eq(n, "strtok")) {
+    } else if (IMP("strtok")) {
         static char *save;
         char *p = strtok_r((char *)(g_mem + A(0)), gs(A(1)), &save);
         r = p ? (uint32_t)((uintptr_t)p - (uintptr_t)g_mem) : 0;
-    } else if (str_eq(n, "strcoll")) {
+    } else if (IMP("strcoll")) {
         r = (uint32_t)strcoll(gs(A(0)), gs(A(1)));
-    } else if (str_eq(n, "atoi")) {
+    } else if (IMP("atoi")) {
         r = (uint32_t)atoi(gs(A(0)));
-    } else if (str_eq(n, "atof")) {
+    } else if (IMP("atof")) {
         x87_push(c, atof(gs(A(0))));
-    } else if (str_eq(n, "strtol") || str_eq(n, "strtoul")) {
+    } else if (IMP("strtol") || IMP("strtoul")) {
         /* (str, endptr, base) with MSVC's 32-bit results; the end pointer is
          * written back (the legacy getaddrinfo, sub_00811adb, reads it) */
         const char *s = gs(A(0));
         char *end = (char *)s;
-        if (str_eq(n, "strtol")) {
+        if (IMP("strtol")) {
             long long v = strtoll(s, &end, (int)A(2));
             r = (uint32_t)(int32_t)(v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : v);
         } else {
@@ -1767,48 +1897,48 @@ int win32_call(CPU *c, uint32_t idx) {
             r = v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
         }
         if (A(1) && mem_is_committed(A(1))) MR32(A(1)) = A(0) ? A(0) + (uint32_t)(end - s) : 0;
-    } else if (str_eq(n, "_ltoa")) {
+    } else if (IMP("_ltoa")) {
         char buf[40]; snprintf(buf, sizeof buf, "%ld", (long)(int32_t)A(0));
         strcpy(((char *)(g_mem + A(1))), buf); r = A(1);
-    } else if (str_eq(n, "_itoa_s")) {
+    } else if (IMP("_itoa_s")) {
         char buf[40]; snprintf(buf, sizeof buf, "%d", (int)A(0));
         if (strlen(buf) + 1 > A(1)) r = 34;
         else { strcpy(((char *)(g_mem + A(2))), buf); r = 0; }
-    } else if (str_eq(n, "abs")) {
+    } else if (IMP("abs")) {
         r = (uint32_t)(A(0) & 0x80000000u ? -(int32_t)A(0) : (int32_t)A(0));
-    } else if (str_eq(n, "tolower")) {
+    } else if (IMP("tolower")) {
         r = (uint32_t)tolower((int)A(0));
-    } else if (str_eq(n, "toupper")) {
+    } else if (IMP("toupper")) {
         r = (uint32_t)toupper((int)A(0));
-    } else if (str_eq(n, "isspace")) {
+    } else if (IMP("isspace")) {
         r = (uint32_t)(isspace((int)A(0)) != 0);
-    } else if (str_eq(n, "isprint")) {
+    } else if (IMP("isprint")) {
         r = (uint32_t)(isprint((int)A(0)) != 0);
-    } else if (str_eq(n, "isdigit")) {
+    } else if (IMP("isdigit")) {
         r = (uint32_t)(isdigit((int)A(0)) != 0);
-    } else if (str_eq(n, "rand")) {
+    } else if (IMP("rand")) {
         /* MSVCR80's rand: a per-thread LCG seeded with 1, RAND_MAX 0x7fff.
          * The host's rand() returns up to 2^31-1, and the game scales
          * rand() / 32767.0 (its engine sounds' random pitch, sub_00508510),
          * which then comes out thousands of times too large. */
         msvc_holdrand = msvc_holdrand * 214013u + 2531011u;
         r = (msvc_holdrand >> 16) & 0x7fffu;
-    } else if (str_eq(n, "srand")) {
+    } else if (IMP("srand")) {
         msvc_holdrand = A(0); r = 0;
 
     /* ---- printf family ---------------------------------------------- */
-    } else if (str_eq(n, "printf")) {
+    } else if (IMP("printf")) {
         char buf[4096];
         int len = gfmt(buf, sizeof buf, gs(A(0)), (uint32_t *)(g_mem + c->esp + 4));
         fwrite(buf, 1, (size_t)len, stdout); r = (uint32_t)len;
-    } else if (str_eq(n, "fprintf")) {
+    } else if (IMP("fprintf")) {
         char buf[4096];
         FILE *fp = file_of(A(0));
         int len = gfmt(buf, sizeof buf, gs(A(1)), (uint32_t *)(g_mem + c->esp + 8));
         if (fp) fwrite(buf, 1, (size_t)len, fp);
         r = (uint32_t)len;
-    } else if (str_eq(n, "sprintf") || str_eq(n, "_snprintf")) {
-        int is_sp = str_eq(n, "sprintf");
+    } else if (IMP("sprintf") || IMP("_snprintf")) {
+        int is_sp = IMP("sprintf");
         uint32_t cap = is_sp ? 0x7FFFFFFFu : A(1);
         uint32_t fmtva = is_sp ? A(1) : A(2);
         uint32_t argoff = is_sp ? 8u : 12u;
@@ -1820,11 +1950,11 @@ int win32_call(CPU *c, uint32_t idx) {
         memcpy(g_mem + A(0), buf, ncopy);
         if (ncopy) g_mem[A(0) + ncopy - 1] = 0;
         r = (uint32_t)len;
-    } else if (str_eq(n, "sprintf_s") || str_eq(n, "vsprintf_s")) {
+    } else if (IMP("sprintf_s") || IMP("vsprintf_s")) {
         uint32_t cap = A(1);
         char buf[4096];
         int len;
-        if (str_eq(n, "sprintf_s"))
+        if (IMP("sprintf_s"))
             len = gfmt(buf, cap < sizeof buf ? cap : sizeof buf, gs(A(2)), (uint32_t *)(g_mem + c->esp + 12));
         else
             len = gfmt(buf, cap < sizeof buf ? cap : sizeof buf, gs(A(2)), (uint32_t *)(g_mem + A(3)));
@@ -1832,8 +1962,8 @@ int win32_call(CPU *c, uint32_t idx) {
         if (ncopy > cap) ncopy = cap;
         if (ncopy) memcpy(g_mem + A(0), buf, ncopy);
         r = (uint32_t)len;
-    } else if (str_eq(n, "vsprintf") || str_eq(n, "_vsnprintf")) {
-        int is_vsp = str_eq(n, "vsprintf");
+    } else if (IMP("vsprintf") || IMP("_vsnprintf")) {
+        int is_vsp = IMP("vsprintf");
         uint32_t cap = is_vsp ? 0x7FFFFFFFu : A(1);
         uint32_t fmtva = is_vsp ? A(1) : A(2);
         uint32_t va = is_vsp ? A(2) : A(3);
@@ -1844,48 +1974,48 @@ int win32_call(CPU *c, uint32_t idx) {
         memcpy(g_mem + A(0), buf, ncopy);
         if (ncopy) g_mem[A(0) + ncopy - 1] = 0;
         r = (uint32_t)len;
-    } else if (str_eq(n, "_vscprintf")) {
+    } else if (IMP("_vscprintf")) {
         char buf[4096];
         r = (uint32_t)gfmt(buf, sizeof buf, gs(A(0)), (uint32_t *)(g_mem + A(1)));
-    } else if (str_eq(n, "sscanf")) {
+    } else if (IMP("sscanf")) {
         r = 0;   /* not needed to boot; the guest handles its own parsing */
-    } else if (str_eq(n, "fflush")) {
+    } else if (IMP("fflush")) {
         FILE *fp = file_of(A(0));
         r = fp ? (uint32_t)fflush(fp) : 0;
 
     /* ---- file I/O ---------------------------------------------------- */
-    } else if (str_eq(n, "fopen")) {
+    } else if (IMP("fopen")) {
         FILE *fp = fopen(xp(gs(A(0))), gs(A(1)));
         r = fp ? file_new(fp) : 0;
-    } else if (str_eq(n, "fclose")) {
+    } else if (IMP("fclose")) {
         FILE *fp = file_of(A(0));
         if (fp && fp != stdin && fp != stdout && fp != stderr) fclose(fp);
         if (IS_FH(A(0))) g_files[(A(0) >> 4) & 0x3F].used = 0;
         r = 0;
-    } else if (str_eq(n, "fread")) {
+    } else if (IMP("fread")) {
         FILE *fp = file_of(A(3));
         r = fp ? (uint32_t)fread(g_mem + A(0), A(1), A(2), fp) : 0;
-    } else if (str_eq(n, "fwrite")) {
+    } else if (IMP("fwrite")) {
         FILE *fp = file_of(A(3));
         r = fp ? (uint32_t)fwrite(g_mem + A(0), A(1), A(2), fp) : 0;
-    } else if (str_eq(n, "fseek")) {
+    } else if (IMP("fseek")) {
         FILE *fp = file_of(A(0));
         r = fp ? (uint32_t)fseek(fp, (long)(int32_t)A(1), (int)A(2)) : 0;
-    } else if (str_eq(n, "ftell")) {
+    } else if (IMP("ftell")) {
         FILE *fp = file_of(A(0));
         r = fp ? (uint32_t)ftell(fp) : 0;
-    } else if (str_eq(n, "fgets")) {
+    } else if (IMP("fgets")) {
         FILE *fp = file_of(A(2));
         char *p = fp ? fgets((char *)(g_mem + A(0)), (int)A(1), fp) : 0;
         r = p ? A(0) : 0;
-    } else if (str_eq(n, "fputs")) {
+    } else if (IMP("fputs")) {
         FILE *fp = file_of(A(1));
         r = fp ? (uint32_t)fputs(gs(A(0)), fp) : 0;
-    } else if (str_eq(n, "remove")) {
+    } else if (IMP("remove")) {
         r = (uint32_t)remove(xp(gs(A(0))));
-    } else if (str_eq(n, "rename")) {
+    } else if (IMP("rename")) {
         r = (uint32_t)rename(xp(gs(A(0))), xp(gs(A(1))));
-    } else if (str_eq(n, "_open") || str_eq(n, "?_open@@YAHPBDHH@Z")) {
+    } else if (IMP("_open") || IMP("?_open@@YAHPBDHH@Z")) {
         /* the C++ overload _open(const char *, int, int) is the same call;
          * the mode is Windows' _S_IREAD/_S_IWRITE (0x100/0x80), not Unix bits */
         uint32_t f = A(1);
@@ -1898,35 +2028,35 @@ int win32_call(CPU *c, uint32_t idx) {
          * process umask applies, as it does to fopen's files */
         mode_t mode = (flags & O_CREAT) && !(A(2) & 0x80u) ? 0444 : 0666;
         r = (uint32_t)open(xp(gs(A(0))), flags | O_BINARY, mode);
-    } else if (str_eq(n, "_sopen")) {
+    } else if (IMP("_sopen")) {
         uint32_t f = A(1);
         int flags = (f & 3u) == 0 ? O_RDONLY : (f & 3u) == 1 ? O_WRONLY : O_RDWR;
         if (f & 0x0100u) flags |= O_CREAT;
         if (f & 0x0200u) flags |= O_TRUNC;
         r = (uint32_t)open(xp(gs(A(0))), flags | O_BINARY, (mode_t)A(3));
-    } else if (str_eq(n, "_close")) {
+    } else if (IMP("_close")) {
         r = (uint32_t)close((int)A(0));
-    } else if (str_eq(n, "_read")) {
+    } else if (IMP("_read")) {
         r = (uint32_t)read((int)A(0), g_mem + A(1), A(2));
-    } else if (str_eq(n, "_write")) {
+    } else if (IMP("_write")) {
         r = (uint32_t)write((int)A(0), g_mem + A(1), A(2));
-    } else if (str_eq(n, "_lseek")) {
+    } else if (IMP("_lseek")) {
         r = (uint32_t)lseek((int)A(0), (off_t)(int32_t)A(1), (int)A(2));
-    } else if (str_eq(n, "_filelength")) {
+    } else if (IMP("_filelength")) {
         off_t cur = lseek((int)A(0), 0, SEEK_CUR);
         off_t end = lseek((int)A(0), 0, SEEK_END);
         lseek((int)A(0), cur, SEEK_SET);
         r = (uint32_t)end;
-    } else if (str_eq(n, "_chmod")) {
+    } else if (IMP("_chmod")) {
         r = (uint32_t)chmod(xp(gs(A(0))), (mode_t)A(1));
-    } else if (str_eq(n, "_mkdir")) {
+    } else if (IMP("_mkdir")) {
         r = (uint32_t)mkdir(xp(gs(A(0))), 0755);
-    } else if (str_eq(n, "_rmdir")) {
+    } else if (IMP("_rmdir")) {
         r = (uint32_t)rmdir(xp(gs(A(0))));
-    } else if (str_eq(n, "_getcwd")) {
+    } else if (IMP("_getcwd")) {
         char *p = getcwd((char *)(g_mem + A(0)), (size_t)A(1));
         r = p ? A(0) : 0;
-    } else if (str_eq(n, "_fullpath")) {
+    } else if (IMP("_fullpath")) {
         /* char *_fullpath(char *absPath, const char *relPath, size_t max):
          * absPath is the output.  The result stays a guest (Windows) path:
          * a relative one gets "C:" + the working directory in front, which
@@ -1948,21 +2078,21 @@ int win32_call(CPU *c, uint32_t idx) {
         } else {
             r = 0;
         }
-    } else if (str_eq(n, "_getdrive")) {
+    } else if (IMP("_getdrive")) {
         r = 3;   /* C: */
-    } else if (str_eq(n, "_getdiskfree")) {
+    } else if (IMP("_getdiskfree")) {
         if (A(1)) memset(g_mem + A(1), 0, 0x20);
         r = 0;
-    } else if (str_eq(n, "__iob_func")) {
+    } else if (IMP("__iob_func")) {
         r = IOB_BASE;
-    } else if (str_eq(n, "CreateDirectoryA")) {
+    } else if (IMP("CreateDirectoryA")) {
         r = (uint32_t)mkdir(xp(gs(A(0))), 0755);
-    } else if (str_eq(n, "DeleteFileA") || str_eq(n, "RemoveDirectoryA")) {
-        r = (uint32_t)(str_eq(n, "DeleteFileA") ? remove(xp(gs(A(0)))) : rmdir(xp(gs(A(0)))));
-    } else if (str_eq(n, "MoveFileA")) {
+    } else if (IMP("DeleteFileA") || IMP("RemoveDirectoryA")) {
+        r = (uint32_t)(IMP("DeleteFileA") ? remove(xp(gs(A(0)))) : rmdir(xp(gs(A(0)))));
+    } else if (IMP("MoveFileA")) {
         r = (uint32_t)rename(xp(gs(A(0))), xp(gs(A(1))));
-    } else if (str_eq(n, "CreateFileA") || str_eq(n, "CreateFileW")) {
-        int is_w = str_eq(n, "CreateFileW");
+    } else if (IMP("CreateFileA") || IMP("CreateFileW")) {
+        int is_w = IMP("CreateFileW");
         uint32_t acc = A(1), disp = A(4);
         int flags = O_RDONLY;
         if ((acc & 0xC0000000u) == 0xC0000000u) flags = O_RDWR;
@@ -1979,18 +2109,18 @@ int win32_call(CPU *c, uint32_t idx) {
         if (fd >= 0 && resolved) { extern void coop_on_file(const char *); coop_on_file(resolved); }
         fprintf(stderr, "win32: %s('%s' -> '%s') = 0x%08x (fd=%d, errno=%d)\n",
                 n, path ? path : "", resolved ? resolved : "", r, fd, errno);
-    } else if (str_eq(n, "ReadFile")) {
+    } else if (IMP("ReadFile")) {
         if (getenv("PROSTREET_READTRACE"))
             fprintf(stderr, "  [ReadFile] h=%08x buf=%08x n=%08x ovl=%08x ret=%08x esp=%08x\n",
                     A(0), A(1), A(2), A(4), c->eip, c->esp);
         r = file_rw(0, (int)(A(0) - 0x20000u), A(1), A(2));
         if (A(3)) MR32(A(3)) = r;
-    } else if (str_eq(n, "WriteFile")) {
+    } else if (IMP("WriteFile")) {
         r = file_rw(1, (int)(A(0) - 0x20000u), A(1), A(2));
         if (A(3)) MR32(A(3)) = r;
-    } else if (str_eq(n, "SetFilePointer")) {
+    } else if (IMP("SetFilePointer")) {
         r = (uint32_t)lseek((int)(A(0) - 0x20000u), (off_t)(int32_t)A(1), (int)A(3));
-    } else if (str_eq(n, "SetFilePointerEx")) {
+    } else if (IMP("SetFilePointerEx")) {
         /* (hFile, LARGE_INTEGER liDistanceToMove, PLARGE_INTEGER lpNewFilePointer, dwMoveMethod):
          * the 64-bit distance is passed by value, so this takes five stack slots. */
         int64_t dist = (int64_t)(((uint64_t)A(2) << 32) | A(1));
@@ -2000,13 +2130,13 @@ int win32_call(CPU *c, uint32_t idx) {
             MR32(A(3) + 4) = (uint32_t)((uint64_t)pos >> 32);
         }
         r = (pos >= 0);
-    } else if (str_eq(n, "GetFileSize")) {
+    } else if (IMP("GetFileSize")) {
         off_t cur = lseek((int)(A(0) - 0x20000u), 0, SEEK_CUR);
         off_t end = lseek((int)(A(0) - 0x20000u), 0, SEEK_END);
         lseek((int)(A(0) - 0x20000u), cur, SEEK_SET);
         if (A(1)) MR32(A(1)) = 0;
         r = (uint32_t)end;
-    } else if (str_eq(n, "GetFileSizeEx")) {
+    } else if (IMP("GetFileSizeEx")) {
         int fd = (int)(A(0) - 0x20000u);
         off_t cur = lseek(fd, 0, SEEK_CUR);
         off_t end = lseek(fd, 0, SEEK_END);
@@ -2016,21 +2146,21 @@ int win32_call(CPU *c, uint32_t idx) {
             MR32(A(1) + 4) = (uint32_t)((uint64_t)end >> 32);
         }
         r = (end >= 0);
-    } else if (str_eq(n, "CloseHandle")) {
+    } else if (IMP("CloseHandle")) {
         h_close(A(0));
         r = 1;
 
     /* ---- time -------------------------------------------------------- */
-    } else if (str_eq(n, "GetTickCount") || str_eq(n, "timeGetTime")) {
+    } else if (IMP("GetTickCount") || IMP("timeGetTime")) {
         r = (uint32_t)real_ms();
-    } else if (str_eq(n, "GetSystemTimeAsFileTime")) {
+    } else if (IMP("GetSystemTimeAsFileTime")) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         uint64_t ft = ((uint64_t)ts.tv_sec + 11644473600ull) * 10000000ull +
                       (uint64_t)ts.tv_nsec / 100u;
         if (A(0)) { MR32(A(0)) = (uint32_t)ft; MR32(A(0) + 4) = (uint32_t)(ft >> 32); }
         r = 0;
-    } else if (str_eq(n, "GetSystemTime")) {
+    } else if (IMP("GetSystemTime")) {
         struct tm tm;
         time_t t = time(0);
         gmtime_r(&t, &tm);
@@ -2044,9 +2174,9 @@ int win32_call(CPU *c, uint32_t idx) {
             MR16(A(0) + 14) = (uint16_t)tm.tm_sec;
         }
         r = 0;
-    } else if (str_eq(n, "SystemTimeToFileTime")) {
+    } else if (IMP("SystemTimeToFileTime")) {
         r = 1;
-    } else if (str_eq(n, "QueryPerformanceCounter")) {
+    } else if (IMP("QueryPerformanceCounter")) {
         /* 100 ns ticks at 10 MHz, what Windows reports and what the dumped
          * process saw: the dump caches more than one calibration made from
          * this frequency (the movie player kept running ten times too slowly
@@ -2056,10 +2186,10 @@ int win32_call(CPU *c, uint32_t idx) {
         uint64_t v = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100ull;
         if (A(0)) { MR32(A(0)) = (uint32_t)v; MR32(A(0) + 4) = (uint32_t)(v >> 32); }
         r = 1;
-    } else if (str_eq(n, "QueryPerformanceFrequency")) {
+    } else if (IMP("QueryPerformanceFrequency")) {
         if (A(0)) { MR32(A(0)) = 10000000u; MR32(A(0) + 4) = 0; }
         r = 1;
-    } else if (str_eq(n, "Sleep") || str_eq(n, "SleepEx")) {
+    } else if (IMP("Sleep") || IMP("SleepEx")) {
         uint32_t ms = A(0);
         if (ms > 0 && ms < 100000u) {
             struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
@@ -2068,15 +2198,15 @@ int win32_call(CPU *c, uint32_t idx) {
             sched_yield();
         }
         r = 0;
-    } else if (str_eq(n, "timeBeginPeriod") || str_eq(n, "timeEndPeriod")) {
+    } else if (IMP("timeBeginPeriod") || IMP("timeEndPeriod")) {
         r = 0;
-    } else if (str_eq(n, "clock")) {
+    } else if (IMP("clock")) {
         r = (uint32_t)((uint64_t)clock() * 1000ull / CLOCKS_PER_SEC);
-    } else if (str_eq(n, "time") || str_eq(n, "_time64")) {
+    } else if (IMP("time") || IMP("_time64")) {
         int64_t t = (int64_t)time(0);
         if (A(0)) { MR32(A(0)) = (uint32_t)t; MR32(A(0) + 4) = (uint32_t)(t >> 32); }
         c->eax = (uint32_t)t; c->edx = (uint32_t)(t >> 32);
-    } else if (str_eq(n, "_ftime64")) {
+    } else if (IMP("_ftime64")) {
         struct timeval tv;
         gettimeofday(&tv, 0);
         if (A(0)) {
@@ -2085,12 +2215,12 @@ int win32_call(CPU *c, uint32_t idx) {
             MR16(A(0) + 10) = 0; MR16(A(0) + 12) = 0;
         }
         r = 0;
-    } else if (str_eq(n, "_localtime64") || str_eq(n, "_localtime32") || str_eq(n, "_gmtime64")) {
+    } else if (IMP("_localtime64") || IMP("_localtime32") || IMP("_gmtime64")) {
         uint32_t p = A(0);
         int64_t v = (int64_t)((uint64_t)MR32(p) | ((uint64_t)MR32(p + 4) << 32));
         time_t t = (time_t)v;
         struct tm tm;
-        if (str_eq(n, "_gmtime64")) gmtime_r(&t, &tm); else localtime_r(&t, &tm);
+        if (IMP("_gmtime64")) gmtime_r(&t, &tm); else localtime_r(&t, &tm);
         uint32_t out = 0x1B021000u;
         mem_commit(out, 0x40);
         MR32(out + 0) = (uint32_t)tm.tm_sec;
@@ -2103,20 +2233,20 @@ int win32_call(CPU *c, uint32_t idx) {
         MR32(out + 28) = (uint32_t)tm.tm_yday;
         MR32(out + 32) = (uint32_t)tm.tm_isdst;
         r = out;
-    } else if (str_eq(n, "_mktime64") || str_eq(n, "_mkgmtime64")) {
+    } else if (IMP("_mktime64") || IMP("_mkgmtime64")) {
         uint32_t p = A(0);
         struct tm tm;
         memset(&tm, 0, sizeof tm);
         tm.tm_sec = (int)MR32(p); tm.tm_min = (int)MR32(p + 4);
         tm.tm_hour = (int)MR32(p + 8); tm.tm_mday = (int)MR32(p + 12);
         tm.tm_mon = (int)MR32(p + 16); tm.tm_year = (int)MR32(p + 20);
-        time_t t = str_eq(n, "_mktime64") ? mktime(&tm) : timegm(&tm);
+        time_t t = IMP("_mktime64") ? mktime(&tm) : timegm(&tm);
         c->eax = (uint32_t)t; c->edx = (uint32_t)((int64_t)t >> 32);
-    } else if (str_eq(n, "_difftime64")) {
+    } else if (IMP("_difftime64")) {
         int64_t a = (int64_t)((uint64_t)A(0) | ((uint64_t)A(1) << 32));
         int64_t b = (int64_t)((uint64_t)A(2) | ((uint64_t)A(3) << 32));
         x87_push(c, (double)(a - b));
-    } else if (str_eq(n, "asctime")) {
+    } else if (IMP("asctime")) {
         uint32_t p = A(0);
         struct tm tm;
         memset(&tm, 0, sizeof tm);
@@ -2131,49 +2261,49 @@ int win32_call(CPU *c, uint32_t idx) {
         r = out;
 
     /* ---- math -------------------------------------------------------- */
-    } else if (str_eq(n, "ceil")) { x87_push(c, ceil(arg_f64(c, 0)));
-    } else if (str_eq(n, "floor")) { x87_push(c, floor(arg_f64(c, 0)));
-    } else if (str_eq(n, "sqrt")) { x87_push(c, sqrt(arg_f64(c, 0)));
-    } else if (str_eq(n, "cos")) { x87_push(c, cos(arg_f64(c, 0)));
-    } else if (str_eq(n, "ldexp")) { x87_push(c, ldexp(arg_f64(c, 0), (int)A(2)));
-    } else if (str_eq(n, "_CIsqrt")) { ST(0) = sqrt(ST(0));
-    } else if (str_eq(n, "_CIfmod")) { double y = ST(0), x = ST(1); FPOP(); ST(0) = fmod(x, y);
-    } else if (str_eq(n, "_CIpow")) { double y = ST(0), x = ST(1); FPOP(); ST(0) = pow(x, y);
-    } else if (str_eq(n, "_CIsin")) { ST(0) = sin(ST(0));
-    } else if (str_eq(n, "_CIcos")) { ST(0) = cos(ST(0));
-    } else if (str_eq(n, "_CIatan2")) { double x = ST(0), y = ST(1); FPOP(); ST(0) = atan2(y, x);
-    } else if (str_eq(n, "_CIacos")) { ST(0) = acos(ST(0));
-    } else if (str_eq(n, "_CIasin")) { ST(0) = asin(ST(0));
-    } else if (str_eq(n, "_CIlog")) { ST(0) = log(ST(0));
-    } else if (str_eq(n, "_CIlog10")) { ST(0) = log10(ST(0));
-    } else if (str_eq(n, "_CIexp")) { ST(0) = exp(ST(0));
-    } else if (str_eq(n, "_CItan")) { ST(0) = tan(ST(0));
-    } else if (str_eq(n, "_CItanh")) { ST(0) = tanh(ST(0));
-    } else if (str_eq(n, "_CIsinh")) { ST(0) = sinh(ST(0));
-    } else if (str_eq(n, "_CIcosh")) { ST(0) = cosh(ST(0));
-    } else if (str_eq(n, "_CIatan")) { ST(0) = atan(ST(0));
-    } else if (str_eq(n, "_isnan")) {
+    } else if (IMP("ceil")) { x87_push(c, ceil(arg_f64(c, 0)));
+    } else if (IMP("floor")) { x87_push(c, floor(arg_f64(c, 0)));
+    } else if (IMP("sqrt")) { x87_push(c, sqrt(arg_f64(c, 0)));
+    } else if (IMP("cos")) { x87_push(c, cos(arg_f64(c, 0)));
+    } else if (IMP("ldexp")) { x87_push(c, ldexp(arg_f64(c, 0), (int)A(2)));
+    } else if (IMP("_CIsqrt")) { ST(0) = sqrt(ST(0));
+    } else if (IMP("_CIfmod")) { double y = ST(0), x = ST(1); FPOP(); ST(0) = fmod(x, y);
+    } else if (IMP("_CIpow")) { double y = ST(0), x = ST(1); FPOP(); ST(0) = pow(x, y);
+    } else if (IMP("_CIsin")) { ST(0) = sin(ST(0));
+    } else if (IMP("_CIcos")) { ST(0) = cos(ST(0));
+    } else if (IMP("_CIatan2")) { double x = ST(0), y = ST(1); FPOP(); ST(0) = atan2(y, x);
+    } else if (IMP("_CIacos")) { ST(0) = acos(ST(0));
+    } else if (IMP("_CIasin")) { ST(0) = asin(ST(0));
+    } else if (IMP("_CIlog")) { ST(0) = log(ST(0));
+    } else if (IMP("_CIlog10")) { ST(0) = log10(ST(0));
+    } else if (IMP("_CIexp")) { ST(0) = exp(ST(0));
+    } else if (IMP("_CItan")) { ST(0) = tan(ST(0));
+    } else if (IMP("_CItanh")) { ST(0) = tanh(ST(0));
+    } else if (IMP("_CIsinh")) { ST(0) = sinh(ST(0));
+    } else if (IMP("_CIcosh")) { ST(0) = cosh(ST(0));
+    } else if (IMP("_CIatan")) { ST(0) = atan(ST(0));
+    } else if (IMP("_isnan")) {
         r = (uint32_t)(isnan(arg_f64(c, 0)) != 0);
 
     /* ---- process / system -------------------------------------------- */
-    } else if (str_eq(n, "GetCurrentProcessId")) {
+    } else if (IMP("GetCurrentProcessId")) {
         r = plat_process_id();
-    } else if (str_eq(n, "GetCurrentThreadId")) {
+    } else if (IMP("GetCurrentThreadId")) {
         r = (uint32_t)(uintptr_t)pthread_self();
-    } else if (str_eq(n, "GetCurrentProcess")) {
+    } else if (IMP("GetCurrentProcess")) {
         r = 0xFFFFFFFFu;
-    } else if (str_eq(n, "GetCurrentThread")) {
+    } else if (IMP("GetCurrentThread")) {
         r = 0xFFFFFFFEu;
-    } else if (str_eq(n, "GetCommandLineA")) {
+    } else if (IMP("GetCommandLineA")) {
         r = g_cmdline_va;
-    } else if (str_eq(n, "GetModuleHandleA")) {
+    } else if (IMP("GetModuleHandleA")) {
         r = 0x00400000u;
-    } else if (str_eq(n, "GetModuleFileNameA")) {
+    } else if (IMP("GetModuleFileNameA")) {
         const char *s = "nfsps.exe";
         uint32_t n2 = A(2);
         snprintf((char *)(g_mem + A(1)), n2, "%s", s);
         r = (uint32_t)strlen(s);
-    } else if (str_eq(n, "GetVersionExA")) {
+    } else if (IMP("GetVersionExA")) {
         uint32_t p = A(0);
         if (p) {
             /* OSVERSIONINFOA: do not touch dwOSVersionInfoSize at +0 */
@@ -2182,7 +2312,7 @@ int win32_call(CPU *c, uint32_t idx) {
             g_mem[p + 20] = 0;             /* szCSDVersion */
         }
         r = 1;
-    } else if (str_eq(n, "GetSystemInfo")) {
+    } else if (IMP("GetSystemInfo")) {
         uint32_t p = A(0);
         if (p) {
             memset(g_mem + p, 0, 0x24);
@@ -2196,7 +2326,7 @@ int win32_call(CPU *c, uint32_t idx) {
             MR32(p + 28) = 0x10000;   /* allocation granularity */
         }
         r = 0;
-    } else if (str_eq(n, "GetCurrentDirectoryA")) {
+    } else if (IMP("GetCurrentDirectoryA")) {
         /* DWORD GetCurrentDirectoryA(DWORD nBufferLength, LPSTR lpBuffer).
          * An absolute PROSTREET_GAMEDIR ("/home/.../Need for Speed ProStreet")
          * is handed to the game as "C:\home\...": the game's path resolver
@@ -2218,7 +2348,7 @@ int win32_call(CPU *c, uint32_t idx) {
         } else {
             r = (uint32_t)len + 1;          /* buffer too small: size needed */
         }
-    } else if (str_eq(n, "SHGetFolderPathA")) {
+    } else if (IMP("SHGetFolderPathA")) {
         /* (hwnd, csidl, token, flags, path[MAX_PATH]).  The game asks for
          * CSIDL_PERSONAL | CSIDL_FLAG_CREATE (0x8005) to find its save folder;
          * every folder maps to "savedata" in the working directory (beside
@@ -2239,34 +2369,34 @@ int win32_call(CPU *c, uint32_t idx) {
             mkdir(xp(dir), 0755);
             r = 0;                          /* S_OK */
         }
-    } else if (str_eq(n, "GetSystemDirectoryA")) {
+    } else if (IMP("GetSystemDirectoryA")) {
         snprintf((char *)(g_mem + A(0)), A(1), "C:\\WINDOWS\\SYSTEM32");
         r = 19;
-    } else if (str_eq(n, "GetLongPathNameA")) {
+    } else if (IMP("GetLongPathNameA")) {
         snprintf((char *)(g_mem + A(1)), A(2), "%s", gs(A(0)));
         r = (uint32_t)strlen(gs(A(0)));
-    } else if (str_eq(n, "GetDriveTypeA")) {
+    } else if (IMP("GetDriveTypeA")) {
         r = 3;
-    } else if (str_eq(n, "GetLogicalDrives")) {
+    } else if (IMP("GetLogicalDrives")) {
         r = 0x0F;
-    } else if (str_eq(n, "GetDiskFreeSpaceExA")) {
+    } else if (IMP("GetDiskFreeSpaceExA")) {
         if (A(1)) { MR32(A(1)) = 0x40000000u; MR32(A(1) + 4) = 0; }
         if (A(2)) { MR32(A(2)) = 0x20000000u; MR32(A(2) + 4) = 0; }
         if (A(3)) { MR32(A(3)) = 0x20000000u; MR32(A(3) + 4) = 0; }
         r = 1;
-    } else if (str_eq(n, "SetErrorMode")) {
+    } else if (IMP("SetErrorMode")) {
         r = 0;
-    } else if (str_eq(n, "IsDebuggerPresent")) {
+    } else if (IMP("IsDebuggerPresent")) {
         r = 0;
-    } else if (str_eq(n, "GetLastError")) {
+    } else if (IMP("GetLastError")) {
         r = 0;
-    } else if (str_eq(n, "OutputDebugStringA")) {
+    } else if (IMP("OutputDebugStringA")) {
         fprintf(stderr, "[guest] %s\n", gs(A(0)));
         r = 0;
-    } else if (str_eq(n, "IsBadReadPtr")) {
+    } else if (IMP("IsBadReadPtr")) {
         uint32_t p = A(0), n2 = A(1);
         r = (uint32_t)(!p || !mem_is_committed(p) || (n2 && !mem_is_committed(p + n2 - 1)));
-    } else if (str_eq(n, "RaiseException")) {
+    } else if (IMP("RaiseException")) {
         uint32_t code = A(0), eflags = A(1), nargs = A(2), aptr = A(3);
         if (!seh_dispatch(c, code, eflags, nargs, aptr)) {
             fprintf(stderr, "\n*** unhandled guest exception %08x raised at %08x\n",
@@ -2275,7 +2405,7 @@ int win32_call(CPU *c, uint32_t idx) {
             guest_exit(255);
         }
         r = 0;
-    } else if (str_eq(n, "_except_handler3")) {
+    } else if (IMP("_except_handler3")) {
         /* MSVCR80's x86 establisher.  The Windows dispatcher calls it with
          * (ExceptionRecord, EstablisherFrame, ContextRecord,
          * DispatcherContext) and it answers with an EXCEPTION_DISPOSITION.
@@ -2285,18 +2415,18 @@ int win32_call(CPU *c, uint32_t idx) {
                                   MR32(base + 8), MR32(base + 12));
         c->esp = base;
         r = disp;
-    } else if (str_eq(n, "SetUnhandledExceptionFilter")) {
+    } else if (IMP("SetUnhandledExceptionFilter")) {
         r = 0;
-    } else if (str_eq(n, "UnhandledExceptionFilter")) {
+    } else if (IMP("UnhandledExceptionFilter")) {
         r = 1;
-    } else if (str_eq(n, "TerminateThread")) {
+    } else if (IMP("TerminateThread")) {
         r = 1;
-    } else if (str_eq(n, "SuspendThread") ||
-               str_eq(n, "SetThreadPriority") || str_eq(n, "GetThreadPriority") ||
-               str_eq(n, "SetThreadIdealProcessor") || str_eq(n, "SetPriorityClass") ||
-               str_eq(n, "GetPriorityClass")) {
+    } else if (IMP("SuspendThread") ||
+               IMP("SetThreadPriority") || IMP("GetThreadPriority") ||
+               IMP("SetThreadIdealProcessor") || IMP("SetPriorityClass") ||
+               IMP("GetPriorityClass")) {
         r = 0;
-    } else if (str_eq(n, "ResumeThread")) {
+    } else if (IMP("ResumeThread")) {
         HEnt *h = h_get(A(0));
         uint32_t prev = 0;
         if (h && h->kind == HK_THREAD) {
@@ -2307,18 +2437,18 @@ int win32_call(CPU *c, uint32_t idx) {
             pthread_mutex_unlock(&h->m);
         }
         r = prev;
-    } else if (str_eq(n, "GetExitCodeThread")) {
+    } else if (IMP("GetExitCodeThread")) {
         HEnt *h = h_get(A(0));
         if (A(1)) MR32(A(1)) = h && h->done ? h->code : 259;
         r = 1;
-    } else if (str_eq(n, "CreateThread")) {
+    } else if (IMP("CreateThread")) {
         r = thread_create(A(2), A(3), 0, A(4));
         uint32_t tid_ptr = A(5);
         if (tid_ptr && mem_is_committed(tid_ptr)) {
             HEnt *e = h_get(r);
             MR32(tid_ptr) = e ? MR32(e->teb + 0x24) : 0;
         }
-    } else if (str_eq(n, "_beginthreadex")) {
+    } else if (IMP("_beginthreadex")) {
         r = thread_create(A(2), A(3), 1, A(4));
         /* the CRT wants the thread id in *thrdaddr (argument 6) */
         uint32_t tid_ptr = A(5);
@@ -2326,11 +2456,11 @@ int win32_call(CPU *c, uint32_t idx) {
             HEnt *e = h_get(r);
             MR32(tid_ptr) = e ? MR32(e->teb + 0x24) : 0;
         }
-    } else if (str_eq(n, "_endthreadex")) {
+    } else if (IMP("_endthreadex")) {
         if (t_thread_exit) { t_thread_exit_code = A(0); longjmp(*t_thread_exit, 1); }
         fprintf(stderr, "win32: _endthreadex outside a guest thread\n");
         abort();
-    } else if (str_eq(n, "WaitForSingleObject")) {
+    } else if (IMP("WaitForSingleObject")) {
         HEnt *h = h_get(A(0));
         uint32_t ms = A(1);
         if (!h) { r = 0xFFFFFFFFu; }
@@ -2395,23 +2525,23 @@ int win32_call(CPU *c, uint32_t idx) {
         } else {
             r = 0;
         }
-    } else if (str_eq(n, "CreateEventA")) {
+    } else if (IMP("CreateEventA")) {
         r = h_make(HK_EVENT);
         HEnt *h = h_get(r);
         if (h) { h->manual = (A(1) != 0); h->signaled = (A(2) != 0); }
-    } else if (str_eq(n, "SetEvent") || str_eq(n, "PulseEvent")) {
+    } else if (IMP("SetEvent") || IMP("PulseEvent")) {
         HEnt *h = h_get(A(0));
         if (h) { pthread_mutex_lock(&h->m); h->signaled = 1; pthread_cond_broadcast(&h->cv); pthread_mutex_unlock(&h->m); }
         r = 1;
-    } else if (str_eq(n, "ResetEvent")) {
+    } else if (IMP("ResetEvent")) {
         HEnt *h = h_get(A(0));
         if (h) { pthread_mutex_lock(&h->m); h->signaled = 0; pthread_mutex_unlock(&h->m); }
         r = 1;
-    } else if (str_eq(n, "CreateMutexA") || str_eq(n, "CreateMutexW")) {
+    } else if (IMP("CreateMutexA") || IMP("CreateMutexW")) {
         r = h_make(HK_MUTEX);
         HEnt *h = h_get(r);
         if (h && A(1)) { h->th = pthread_self(); h->count = 1; }   /* bInitialOwner */
-    } else if (str_eq(n, "ReleaseMutex")) {
+    } else if (IMP("ReleaseMutex")) {
         HEnt *h = h_get(A(0));
         r = 0;
         if (h && h->kind == HK_MUTEX) {
@@ -2422,11 +2552,11 @@ int win32_call(CPU *c, uint32_t idx) {
             }
             pthread_mutex_unlock(&h->m);
         }
-    } else if (str_eq(n, "CreateSemaphoreA")) {
+    } else if (IMP("CreateSemaphoreA")) {
         r = h_make(HK_SEM);
         HEnt *h = h_get(r);
         if (h) h->count = (long)A(1);
-    } else if (str_eq(n, "ReleaseSemaphore")) {
+    } else if (IMP("ReleaseSemaphore")) {
         HEnt *h = h_get(A(0));
         if (h) {
             pthread_mutex_lock(&h->m);
@@ -2438,54 +2568,54 @@ int win32_call(CPU *c, uint32_t idx) {
             pthread_mutex_unlock(&h->m);
         }
         r = 1;
-    } else if (str_eq(n, "DuplicateHandle")) {
+    } else if (IMP("DuplicateHandle")) {
         r = 0;
-    } else if (str_eq(n, "InitializeCriticalSection") || str_eq(n, "DeleteCriticalSection")) {
+    } else if (IMP("InitializeCriticalSection") || IMP("DeleteCriticalSection")) {
         r = 0;
-    } else if (str_eq(n, "EnterCriticalSection")) {
+    } else if (IMP("EnterCriticalSection")) {
         pthread_mutex_t *m = A(0) ? cs_get(A(0)) : NULL;
         if (m) pthread_mutex_lock(m);
         r = 0;
-    } else if (str_eq(n, "LeaveCriticalSection")) {
+    } else if (IMP("LeaveCriticalSection")) {
         pthread_mutex_t *m = A(0) ? cs_get(A(0)) : NULL;
         if (m) pthread_mutex_unlock(m);     /* EPERM when not the owner: ignored */
         r = 0;
-    } else if (str_eq(n, "TryEnterCriticalSection")) {
+    } else if (IMP("TryEnterCriticalSection")) {
         pthread_mutex_t *m = A(0) ? cs_get(A(0)) : NULL;
         r = (!m || pthread_mutex_trylock(m) == 0) ? 1 : 0;
-    } else if (str_eq(n, "CreateWaitableTimerA")) {
+    } else if (IMP("CreateWaitableTimerA")) {
         r = h_make(HK_EVENT);
-    } else if (str_eq(n, "SetWaitableTimer")) {
+    } else if (IMP("SetWaitableTimer")) {
         r = 1;
-    } else if (str_eq(n, "CreateToolhelp32Snapshot")) {
+    } else if (IMP("CreateToolhelp32Snapshot")) {
         r = 0xFFFFFFFFu;
-    } else if (str_eq(n, "Process32First") || str_eq(n, "Process32Next")) {
+    } else if (IMP("Process32First") || IMP("Process32Next")) {
         r = 0;
-    } else if (str_eq(n, "InterlockedCompareExchange")) {
+    } else if (IMP("InterlockedCompareExchange")) {
         uint32_t *p = (uint32_t *)(g_mem + A(0));
         uint32_t cmp = A(2), xchg = A(1);
         __atomic_compare_exchange_n(p, &cmp, xchg, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
         r = cmp;   /* previous value, whether or not the exchange happened */
-    } else if (str_eq(n, "InterlockedExchange")) {
+    } else if (IMP("InterlockedExchange")) {
         r = __atomic_exchange_n((uint32_t *)(g_mem + A(0)), A(1), __ATOMIC_SEQ_CST);
-    } else if (str_eq(n, "InterlockedExchangeAdd")) {
+    } else if (IMP("InterlockedExchangeAdd")) {
         r = __atomic_fetch_add((uint32_t *)(g_mem + A(0)), A(1), __ATOMIC_SEQ_CST);
-    } else if (str_eq(n, "InterlockedDecrement")) {
+    } else if (IMP("InterlockedDecrement")) {
         r = __atomic_sub_fetch((uint32_t *)(g_mem + A(0)), 1u, __ATOMIC_SEQ_CST);
-    } else if (str_eq(n, "InterlockedIncrement")) {
+    } else if (IMP("InterlockedIncrement")) {
         r = __atomic_add_fetch((uint32_t *)(g_mem + A(0)), 1u, __ATOMIC_SEQ_CST);
-    } else if (str_eq(n, "TlsAlloc")) {
+    } else if (IMP("TlsAlloc")) {
         r = g_tls_next_index++;
-    } else if (str_eq(n, "TlsGetValue")) {
+    } else if (IMP("TlsGetValue")) {
         uint32_t s = tls_slot(c, A(0));
         r = s ? MR32(s) : 0;
-    } else if (str_eq(n, "TlsSetValue")) {
+    } else if (IMP("TlsSetValue")) {
         uint32_t s = tls_slot(c, A(0));
         if (s) MR32(s) = A(1);
         r = 1;
 
     /* ---- encoding ---------------------------------------------------- */
-    } else if (str_eq(n, "MultiByteToWideChar")) {
+    } else if (IMP("MultiByteToWideChar")) {
         const char *s = gs(A(2));
         int len = (int)A(3);
         if (len < 0) len = (int)strlen(s) + 1;
@@ -2496,7 +2626,7 @@ int win32_call(CPU *c, uint32_t idx) {
             for (int i = 0; i < count; i++) d[i] = (uint16_t)(unsigned char)s[i];
         }
         r = (uint32_t)len;
-    } else if (str_eq(n, "WideCharToMultiByte")) {
+    } else if (IMP("WideCharToMultiByte")) {
         const uint16_t *s = (const uint16_t *)(g_mem + A(2));
         int len = (int)A(3);
         if (len < 0) {
@@ -2513,7 +2643,7 @@ int win32_call(CPU *c, uint32_t idx) {
         r = (uint32_t)len;
 
     /* ---- qsort / bsearch --------------------------------------------- */
-    } else if (str_eq(n, "qsort")) {
+    } else if (IMP("qsort")) {
         uint32_t base = A(0), cnt = A(1), sz = A(2), cmp = A(3);
         /* Ascending insertion sort (stable).  The comparator is guest code
          * called as cmp(prev, elem), so the scratch element must be guest
@@ -2544,7 +2674,7 @@ int win32_call(CPU *c, uint32_t idx) {
         if (heap) gh_free(heap);
         c->esp = esp0;
         r = 0;
-    } else if (str_eq(n, "bsearch")) {
+    } else if (IMP("bsearch")) {
         uint32_t key = A(0), base = A(1), cnt = A(2), sz = A(3), cmp = A(4);
         uint32_t lo = 0, hi = cnt;
         r = 0;
@@ -2562,37 +2692,37 @@ int win32_call(CPU *c, uint32_t idx) {
         }
 
     /* ---- getenv / filesystem find ------------------------------------ */
-    } else if (str_eq(n, "getenv")) {
+    } else if (IMP("getenv")) {
         r = 0;
-    } else if (str_eq(n, "_setjmp3")) {
+    } else if (IMP("_setjmp3")) {
         /* sub_006e0650 (a protected call: the error jump chain at +0x50, Lua's
          * luaD_rawrunprotected shape) sets a jump buffer and runs a function.
          * The first return of setjmp is 0, which is all a run without errors
          * needs.  A real longjmp back into lifted code is not supported. */
         r = 0;
-    } else if (str_eq(n, "longjmp")) {
+    } else if (IMP("longjmp")) {
         fprintf(stderr, "\n*** longjmp(%#x, %d) from %#x: a protected call raised an error; not supported\n", A(0), (int)A(1), c->eip);
         guest_exit(255);
-    } else if (str_eq(n, "_findfirst64i32")) {
+    } else if (IMP("_findfirst64i32")) {
         /* intptr_t _findfirst64i32(const char *spec, struct _finddata64i32_t *)
          * (the memcard code lists the save folders with it) */
         r = find_first(gs(A(0)), A(1));
-    } else if (str_eq(n, "_findnext64i32")) {
+    } else if (IMP("_findnext64i32")) {
         r = find_next(A(0), A(1));
-    } else if (str_eq(n, "_findclose")) {
+    } else if (IMP("_findclose")) {
         r = find_close(A(0));
 
     /* ---- MSVC C++ runtime -------------------------------------------- */
-    } else if (str_eq(n, "__CxxThrowException")) {
+    } else if (IMP("__CxxThrowException")) {
         fprintf(stderr, "\n*** C++ exception thrown (obj=%08x)\n", A(0));
         guest_exit(255);
-    } else if (str_eq(n, "__RTDynamicCast")) {
+    } else if (IMP("__RTDynamicCast")) {
         r = 0;
-    } else if (str_eq(n, "?_type_info_dtor_internal_method@type_info@@QAEXXZ")) {
+    } else if (IMP("?_type_info_dtor_internal_method@type_info@@QAEXXZ")) {
         r = 0;
-    } else if (str_eq(n, "??0exception@std@@QAE@XZ") ||
-               str_eq(n, "??0exception@std@@QAE@ABV01@@Z") ||
-               str_eq(n, "??1exception@std@@UAE@XZ")) {
+    } else if (IMP("??0exception@std@@QAE@XZ") ||
+               IMP("??0exception@std@@QAE@ABV01@@Z") ||
+               IMP("??1exception@std@@UAE@XZ")) {
         r = c->ecx;
     } else if (strncmp(n, "??0?$basic_string@DU", 20) == 0) {
         uint32_t self = c->ecx;
@@ -2632,19 +2762,19 @@ int win32_call(CPU *c, uint32_t idx) {
         r = 0;
 
     /* ---- registry (ADVAPI32) ---------------------------------------- */
-    } else if (str_eq(n, "RegOpenKeyExA") || str_eq(n, "RegCreateKeyA")) {
-        uint32_t phkResult = str_eq(n, "RegOpenKeyExA") ? A(4) : A(2);
+    } else if (IMP("RegOpenKeyExA") || IMP("RegCreateKeyA")) {
+        uint32_t phkResult = IMP("RegOpenKeyExA") ? A(4) : A(2);
         if (phkResult && mem_is_committed(phkResult)) MR32(phkResult) = 0x100;
         r = 0; /* ERROR_SUCCESS */
-    } else if (str_eq(n, "RegCloseKey")) {
+    } else if (IMP("RegCloseKey")) {
         r = 0; /* ERROR_SUCCESS */
-    } else if (str_eq(n, "RegSetValueExA")) {
+    } else if (IMP("RegSetValueExA")) {
         /* (hKey, name, reserved, type, data, cb): DWORD values are kept */
         uint32_t nameptr = A(1), type = A(3), pdata = A(4), cb = A(5);
         if (type == 4u && cb >= 4u && nameptr && mem_is_committed(nameptr) && pdata && mem_is_committed(pdata))
             reg_set((const char *)(g_mem + nameptr), MR32(pdata));
         r = 0; /* ERROR_SUCCESS */
-    } else if (str_eq(n, "RegQueryValueExA")) {
+    } else if (IMP("RegQueryValueExA")) {
         uint32_t nameptr = A(1), ptype = A(3), pdata = A(4), pcb = A(5);
         const char *vn = (nameptr && mem_is_committed(nameptr)) ? (const char *)(g_mem + nameptr) : "";
         const char *sval = NULL;
@@ -2688,10 +2818,10 @@ int win32_call(CPU *c, uint32_t idx) {
         }
 
     /* ---- misc / graphics: explicit stubs ----------------------------- */
-    } else if (str_eq(n, "MessageBoxA")) {
+    } else if (IMP("MessageBoxA")) {
         fprintf(stderr, "\n[MessageBoxA] %s\n[MessageBoxA] %s\n", gs(A(1)), gs(A(2)));
         r = 1;
-    } else if (str_eq(n, "PeekMessageA")) {
+    } else if (IMP("PeekMessageA")) {
         /* BOOL PeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg) */
         uint32_t pm = A(0);
         uint32_t hwnd = A(1);
@@ -2728,7 +2858,7 @@ int win32_call(CPU *c, uint32_t idx) {
                 r = 0u;
             }
         }
-    } else if (str_eq(n, "GetMessageA")) {
+    } else if (IMP("GetMessageA")) {
         /* BOOL GetMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax) */
         uint32_t pm = A(0);
         uint32_t hwnd = A(1);
@@ -2763,7 +2893,7 @@ int win32_call(CPU *c, uint32_t idx) {
                 r = 1u;
             }
         }
-    } else if (str_eq(n, "DispatchMessageA")) {
+    } else if (IMP("DispatchMessageA")) {
         uint32_t pm = A(0);
         uint32_t wndproc = 0;
         pthread_mutex_lock(&g_wmq_mtx);
@@ -2789,7 +2919,7 @@ int win32_call(CPU *c, uint32_t idx) {
         } else {
             r = 0;
         }
-    } else if (str_eq(n, "TranslateMessage")) {
+    } else if (IMP("TranslateMessage")) {
         uint32_t pm = A(0);
         r = 0;
         if (pm && mem_is_committed(pm) && mem_is_committed(pm + 27u)) {
@@ -2808,7 +2938,7 @@ int win32_call(CPU *c, uint32_t idx) {
                 }
             }
         }
-    } else if (str_eq(n, "PostMessageA")) {
+    } else if (IMP("PostMessageA")) {
         /* BOOL PostMessageA(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam) */
         uint32_t hwnd = A(0);
         uint32_t msg = A(1);
@@ -2819,14 +2949,14 @@ int win32_call(CPU *c, uint32_t idx) {
         } else {
             r = 0u;
         }
-    } else if (str_eq(n, "ShowWindow") || str_eq(n, "UpdateWindow") || str_eq(n, "DestroyWindow")) {
+    } else if (IMP("ShowWindow") || IMP("UpdateWindow") || IMP("DestroyWindow")) {
         r = 1u;
-    } else if (str_eq(n, "SetFocus") || str_eq(n, "SetForegroundWindow")) {
+    } else if (IMP("SetFocus") || IMP("SetForegroundWindow")) {
         r = (A(0) == 0 || A(0) == g_hwnd) ? g_hwnd : 0u;
-    } else if (str_eq(n, "RegisterClassExA") || str_eq(n, "RegisterClassA")) {
+    } else if (IMP("RegisterClassExA") || IMP("RegisterClassA")) {
         uint32_t wc = A(0);
-        uint32_t off = str_eq(n, "RegisterClassExA") ? 8u : 4u;
-        uint32_t sz = str_eq(n, "RegisterClassExA") ? 48u : 40u;
+        uint32_t off = IMP("RegisterClassExA") ? 8u : 4u;
+        uint32_t sz = IMP("RegisterClassExA") ? 48u : 40u;
         r = 0;
         if (wc && mem_is_committed(wc) && mem_is_committed(wc + sz - 1u)) {
             uint32_t wp = MR32(wc + off);
@@ -2838,7 +2968,7 @@ int win32_call(CPU *c, uint32_t idx) {
                 r = 0xC001u;
             }
         }
-    } else if (str_eq(n, "CreateWindowExA")) {
+    } else if (IMP("CreateWindowExA")) {
         r = g_hwnd;
         if (!g_wm_activated) {
             g_wm_activated = 1;
@@ -2849,25 +2979,25 @@ int win32_call(CPU *c, uint32_t idx) {
             wm_push(0x0007u, 0u, 0u);   /* WM_SETFOCUS */
             wm_push(0x000Fu, 0u, 0u);   /* WM_PAINT */
         }
-    } else if (str_eq(n, "DefWindowProcA")) {
+    } else if (IMP("DefWindowProcA")) {
         r = 0;
-    } else if (str_eq(n, "GetClientRect") || str_eq(n, "GetWindowRect")) {
+    } else if (IMP("GetClientRect") || IMP("GetWindowRect")) {
         uint32_t rw = 1280, rh = 720;
         reg_get("g_Width", &rw); reg_get("g_Height", &rh);
         if (A(1)) { MR32(A(1)) = 0; MR32(A(1) + 4) = 0; MR32(A(1) + 8) = rw; MR32(A(1) + 12) = rh; }
         r = 1;
-    } else if (str_eq(n, "PostQuitMessage")) {
+    } else if (IMP("PostQuitMessage")) {
         wm_push(0x0012u, A(0), 0u);     /* WM_QUIT */
         r = 0;
-    } else if (str_eq(n, "ShowCursor")) {
+    } else if (IMP("ShowCursor")) {
         r = 0;
-    } else if (str_eq(n, "GetDesktopWindow")) {
+    } else if (IMP("GetDesktopWindow")) {
         r = 0x00B00000u;
-    } else if (str_eq(n, "GetKeyboardLayout")) {
+    } else if (IMP("GetKeyboardLayout")) {
         r = 0x04090409u;                                 /* US English */
-    } else if (str_eq(n, "GetKeyState")) {
+    } else if (IMP("GetKeyState")) {
         r = 0;                                           /* no modifier or lock is down */
-    } else if (str_eq(n, "MapVirtualKeyA") || str_eq(n, "MapVirtualKeyExA")) {
+    } else if (IMP("MapVirtualKeyA") || IMP("MapVirtualKeyExA")) {
         /* The game turns each DirectInput scan code into a virtual key
          * (sub_0089c843) before it reacts to it; without this a pressed key was
          * dropped.  Type 1 = scan code to virtual key, US layout, set 1. */
@@ -2892,7 +3022,7 @@ int win32_call(CPU *c, uint32_t idx) {
             else if (code >= 0x60 && code <= 0x69) r = '0' + (code - 0x60);
             else for (size_t i = 0; i < sizeof oem / sizeof oem[0]; i++) if ((uint8_t)oem[i][0] == code) { r = (uint8_t)oem[i][1]; break; }
         }
-    } else if (str_eq(n, "ToUnicode")) {
+    } else if (IMP("ToUnicode")) {
         /* (vk, scan, keystate[256], buf, cch, flags): the character the key
          * types on a US layout.  The controls screen names letter and digit
          * keys this way (sub_006a53e0); without it N (nitrous) and the A/Z
@@ -2916,62 +3046,62 @@ int win32_call(CPU *c, uint32_t idx) {
             if (cch >= 2 && mem_is_committed(buf + 3u)) { MR8(buf + 2u) = 0; MR8(buf + 3u) = 0; }
             r = 1;
         }
-    } else if (str_eq(n, "GetActiveWindow") || str_eq(n, "GetForegroundWindow")) {
+    } else if (IMP("GetActiveWindow") || IMP("GetForegroundWindow")) {
         r = g_hwnd ? g_hwnd : 0x00B00001u;
-    } else if (str_eq(n, "Direct3DCreate9")) {
+    } else if (IMP("Direct3DCreate9")) {
         r = com_direct3dcreate9();
-    } else if (str_eq(n, "DirectInput8Create")) {
+    } else if (IMP("DirectInput8Create")) {
         /* (hinst, dwVersion, riidltf, ppvOut, punkOuter): the interface goes to
          * the fourth argument, not into the IID that the third points at. */
         uint32_t ppvOut = A(3);
         r = com_directinput8create(ppvOut);
         /* Fall through to finish label */
-    } else if (str_eq(e->dll, "DSOUND.dll") && str_eq(n, "#1")) {
+    } else if (str_eq(e->dll, "DSOUND.dll") && IMP("#1")) {
         /* DirectSoundCreate(lpcGuid, ppDS, pUnkOuter) */
         r = com_directsoundcreate(A(1));
     } else if (strncmp(n, "D3DX", 4) == 0) {
-        if (str_eq(n, "D3DXMatrixMultiply")) {
+        if (IMP("D3DXMatrixMultiply")) {
             uint32_t a0 = A(0), a1 = A(1), a2 = A(2);
             D3DXMATRIX* pOut = (D3DXMATRIX*)(uintptr_t)(g_mem + a0);
             const D3DXMATRIX* pM1 = (const D3DXMATRIX*)(uintptr_t)(g_mem + a1);
             const D3DXMATRIX* pM2 = (const D3DXMATRIX*)(uintptr_t)(g_mem + a2);
             D3DXMatrixMultiply(pOut, pM1, pM2);
             r = a0;
-        } else if (str_eq(n, "D3DXMatrixMultiplyTranspose")) {
+        } else if (IMP("D3DXMatrixMultiplyTranspose")) {
             uint32_t a0 = A(0), a1 = A(1), a2 = A(2);
             D3DXMATRIX* pOut = (D3DXMATRIX*)(uintptr_t)(g_mem + a0);
             const D3DXMATRIX* pM1 = (const D3DXMATRIX*)(uintptr_t)(g_mem + a1);
             const D3DXMATRIX* pM2 = (const D3DXMATRIX*)(uintptr_t)(g_mem + a2);
             D3DXMatrixMultiplyTranspose(pOut, pM1, pM2);
             r = a0;
-        } else if (str_eq(n, "D3DXMatrixTranspose")) {
+        } else if (IMP("D3DXMatrixTranspose")) {
             uint32_t a0 = A(0), a1 = A(1);
             D3DXMATRIX* pOut = (D3DXMATRIX*)(uintptr_t)(g_mem + a0);
             const D3DXMATRIX* pM = (const D3DXMATRIX*)(uintptr_t)(g_mem + a1);
             D3DXMatrixTranspose(pOut, pM);
             r = a0;
-        } else if (str_eq(n, "D3DXMatrixInverse")) {
+        } else if (IMP("D3DXMatrixInverse")) {
             uint32_t a0 = A(0), a1 = A(1), a2 = A(2);
             D3DXMATRIX* pOut = (D3DXMATRIX*)(uintptr_t)(g_mem + a0);
             float* pDeterminant = a1 ? (float*)(uintptr_t)(g_mem + a1) : NULL;
             const D3DXMATRIX* pM = (const D3DXMATRIX*)(uintptr_t)(g_mem + a2);
             D3DXMatrixInverse(pOut, pDeterminant, pM);
             r = a0;
-        } else if (str_eq(n, "D3DXVec3Transform")) {
+        } else if (IMP("D3DXVec3Transform")) {
             uint32_t a0 = A(0), a1 = A(1), a2 = A(2);
             D3DXVECTOR4* pOut = (D3DXVECTOR4*)(uintptr_t)(g_mem + a0);
             const D3DXVECTOR3* pV = (const D3DXVECTOR3*)(uintptr_t)(g_mem + a1);
             const D3DXMATRIX* pM = (const D3DXMATRIX*)(uintptr_t)(g_mem + a2);
             D3DXVec3Transform(pOut, pV, pM);
             r = a0;
-        } else if (str_eq(n, "D3DXVec4Transform")) {
+        } else if (IMP("D3DXVec4Transform")) {
             uint32_t a0 = A(0), a1 = A(1), a2 = A(2);
             D3DXVECTOR4* pOut = (D3DXVECTOR4*)(uintptr_t)(g_mem + a0);
             const D3DXVECTOR4* pV = (const D3DXVECTOR4*)(uintptr_t)(g_mem + a1);
             const D3DXMATRIX* pM = (const D3DXMATRIX*)(uintptr_t)(g_mem + a2);
             D3DXVec4Transform(pOut, pV, pM);
             r = a0;
-        } else if (str_eq(n, "D3DXCreateEffectFromResourceA")) {
+        } else if (IMP("D3DXCreateEffectFromResourceA")) {
             extern uint32_t com_create_effect(void);
             uint32_t ppEffect = A(7);
             uint32_t ppErrorBuffer = A(8);
@@ -2998,11 +3128,11 @@ int win32_call(CPU *c, uint32_t idx) {
                         ok ? "created" : "inert (not read)", eff, ppEffect);
                 r = 0; /* D3D_OK */
             }
-        } else if (str_eq(n, "D3DXCreateEffectPool")) {
+        } else if (IMP("D3DXCreateEffectPool")) {
             uint32_t ppPool = A(0);
             if (ppPool && mem_is_committed(ppPool)) MR32(ppPool) = 0x6e000000;
             r = 0; /* D3D_OK */
-        } else if (str_eq(n, "D3DXGetVertexShaderProfile")) {
+        } else if (IMP("D3DXGetVertexShaderProfile")) {
             /* The guest dereferences the result in its own address space, so
              * the string must live in guest memory. A host pointer cast to
              * uint32_t is truncated and points at nothing the guest can read.
@@ -3012,24 +3142,24 @@ int win32_call(CPU *c, uint32_t idx) {
             const char* profile = D3DXGetVertexShaderProfile((void*)(uintptr_t)A(0));
             if (!vs_profile_va) vs_profile_va = gh_guest_str(profile);
             r = vs_profile_va;
-        } else if (str_eq(n, "D3DXGetPixelShaderProfile")) {
+        } else if (IMP("D3DXGetPixelShaderProfile")) {
             static uint32_t ps_profile_va;
             const char* profile = D3DXGetPixelShaderProfile((void*)(uintptr_t)A(0));
             if (!ps_profile_va) ps_profile_va = gh_guest_str(profile);
             r = ps_profile_va;
-        } else if (str_eq(n, "D3DXCreateCubeTextureFromFileInMemory")) {
+        } else if (IMP("D3DXCreateCubeTextureFromFileInMemory")) {
             extern uint32_t com_new(uint32_t iface, uint32_t extra);
             uint32_t ppCubeTexture = A(3);
             if (ppCubeTexture && mem_is_committed(ppCubeTexture)) MR32(ppCubeTexture) = com_new(4, 64);
             r = 0; /* D3D_OK */
-        } else if (str_eq(n, "D3DXCreateVolumeTextureFromFileInMemory")) {
+        } else if (IMP("D3DXCreateVolumeTextureFromFileInMemory")) {
             extern uint32_t com_new(uint32_t iface, uint32_t extra);
             uint32_t ppVolumeTexture = A(3);
             if (ppVolumeTexture && mem_is_committed(ppVolumeTexture)) MR32(ppVolumeTexture) = com_new(3, 64);
             r = 0; /* D3D_OK */
-        } else if (str_eq(n, "D3DXSaveSurfaceToFileA")) {
+        } else if (IMP("D3DXSaveSurfaceToFileA")) {
             r = 0; /* D3D_OK */
-        } else if (str_eq(n, "D3DXSaveSurfaceToFileInMemory")) {
+        } else if (IMP("D3DXSaveSurfaceToFileInMemory")) {
             r = 0; /* D3D_OK */
         } else {
             r = 0;
@@ -3058,7 +3188,7 @@ int win32_call(CPU *c, uint32_t idx) {
      * continuation only when eip is RET, so it skipped it and leaked the
      * frame (a /GS failure in sub_004556e0 while a race loaded). */
     if (c->eip == SENTINEL) c->eip = ret_eip;
-    { extern void rt_watch_check(CPU *, const char *, uint32_t); rt_watch_check(c, n, c->eip); }
+    RT_WATCH_CHECK(c, n, c->eip);
     c->eax = r;
     c->esp += 4u * (uint32_t)e->nargs;
     return 1;

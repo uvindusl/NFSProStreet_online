@@ -478,8 +478,10 @@ if (usePsGpu) {
       };
       let pumpScheduled = false;
       const pumpCh = new MessageChannel();
+      pl.pace = true;                                            // one frame for each refresh of the screen
       pumpCh.port1.onmessage = () => {
         pumpScheduled = false;
+        if (document.hidden) pl.shown = false;                   // no screen to wait for
         pl.pump(12);
         (globalThis as any).prostreetFrames = pl.stats.frames;
         if (pl.hasPending()) schedulePump();
@@ -490,11 +492,16 @@ if (usePsGpu) {
         pumpCh.port2.postMessage(null);
       };
       pl.onWorkDone = () => { if (pl.hasPending()) schedulePump(); };
+      document.addEventListener('visibilitychange', schedulePump);   // hidden: no refresh lets a waiting frame go
       // ?perf: the split of each frame's page-thread cost, so a stutter can be attributed (pump/encode vs
       // texture uploads vs pipeline creation vs waiting on the GPU) without opening DevTools.
       let pt = performance.now(), pf = 0, pp = 0, pu = 0, ppi = 0, pd = 0, perfAt = performance.now();
       const tick = () => {
-        pl.pump(12);
+        // The browser takes the canvas's picture after this callback: a frame drawn since the last refresh still waits
+        // for that, and one drawn now would take its place, never seen.
+        const waits = pl.shown;
+        pl.shown = false;
+        if (waits) schedulePump(); else pl.pump(12);
         (globalThis as any).prostreetFrames = pl.stats.frames;
         if (pl.stats.frames > 0) hideOverlay();
         if (pl.hasPending()) schedulePump();

@@ -153,6 +153,8 @@ static inline guest_fn_t dispatch_fast(uint32_t a){
  * dispatch.c: callchk_slow(). */
 void callchk_slow(struct CPU *c, uint32_t expect);
 #define CALLCHK(c_, r_) do { if (__builtin_expect((c_)->eip != (r_), 0)) callchk_slow((c_), (r_)); } while (0)
+/* the same in a function with its registers in locals (LREGS): the slow path runs guest code */
+#define CALLCHK_LR(c_, r_) do { if (__builtin_expect((c_)->eip != (r_), 0)) { callchk_slow((c_), (r_)); LR_FG; LR_FF; } } while (0)
 #define DISPATCH_CALL(c_, t_) do { uint32_t _dc = (uint32_t)(t_); guest_fn_t _df = dispatch_fast(_dc); \
     if (_df) _df(c_); else dispatch_indirect((c_), _dc); } while (0)
 #ifdef __wasm__

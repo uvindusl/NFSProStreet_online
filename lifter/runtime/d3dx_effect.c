@@ -20,6 +20,7 @@
  * D3DX allows too. */
 #include "rt.h"
 #include "cpu.h"
+#include "gpu_rec.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,12 +54,20 @@ typedef struct {
     int nlit; float *lit;                   /* CLIT, as floats */
     int ncode; uint32_t *code;              /* FXLC instructions (after the count) */
     int nins;
+    uint64_t seen[32], ver;                 /* the inputs' versions at the last run, and that run's own (val_ver) */
+    struct PresRegs *kept;                  /* what it left; NULL before the first run or if that failed */
 } FxPres;
+
+/* What upload() needs to see that a float constant has not changed, side by side: the constant and its parameter lie
+ * in four places in memory, and a heavy frame asks this 100,000 times. */
+typedef struct { const uint64_t *ver; uint32_t low; uint8_t reg, i; uint16_t count; } FxQuick;
 
 typedef struct {
     uint32_t bytecode, size, obj;           /* guest copy of the bytecode; device shader object */
     int is_ps, nconst, has_pres;
     FxConst *consts;
+    FxQuick *quick; int nquick;             /* the float constants (quick_make); nquick -1: not to be used */
+    uint8_t *rest; int nrest;               /* the other constants with something to set */
     FxPres *pres;
 } FxShader;
 
@@ -73,7 +82,8 @@ typedef struct FxParam {
     uint32_t name_va, sem_va, handle;
     uint32_t type, cls, rows, cols, elements, flags;
     uint32_t n;                             /* value dwords: rows*cols*max(1,elements) */
-    uint32_t *val;                          /* numeric value, row-major per element */
+    uint32_t *val;                          /* numeric value, row-major per element (after its version: val_ver) */
+    int blur;                               /* cvBlurParams, which is kept 0 */
     uint32_t tex;                           /* texture parameters: the guest texture */
     uint32_t nstates;                       /* sampler parameters */
     FxState *states;
@@ -81,6 +91,12 @@ typedef struct FxParam {
     struct FxParam *ann;
     uint32_t *elem_handles;
 } FxParam;
+
+/* A value's version, a number no other value or earlier content ever had, is kept in front of it, so that effects which
+ * share a value share its version.  upload() leaves out constants whose registers still hold the same version. */
+static uint64_t g_val_ver;
+static uint64_t *val_ver(const uint32_t *val) { return (uint64_t *)(uintptr_t)(val - 2); }
+static void val_written(uint32_t *val) { *val_ver(val) = __atomic_add_fetch(&g_val_ver, 1, __ATOMIC_RELAXED); }
 
 typedef struct {
     char *name; uint32_t name_va, handle, nann, nstates;
@@ -180,8 +196,10 @@ static void read_value(Fx *fx, FxParam *p, uint32_t toff, uint32_t voff) {
         uint32_t per = p->rows * p->cols, ne = p->elements ? p->elements : 1;
         if (!per || per > 16 || ne > 4096) { fx->ok = 0; return; }
         p->n = per * ne;
-        p->val = calloc(p->n, 4);
+        p->val = calloc(p->n + 2, 4);
         if (!p->val) { fx->ok = 0; return; }
+        p->val += 2; val_written(p->val);
+        p->blur = p->name && !strcasecmp(p->name, "cvBlurParams");
         for (uint32_t i = 0; i < p->n; i++) p->val[i] = dw(fx, 8 + voff + 4 * i);
     } else if (p->cls == 4 && p->type >= 10 && p->type <= 14) {     /* sampler { nstates, states } */
         uint32_t o = 8 + voff;
@@ -515,7 +533,7 @@ int fx_create(uint32_t obj, uint32_t name_va, uint32_t pool) {
             for (uint32_t j = 0; j < of->nparams; j++)
                 if ((of->params[j].flags & 1u) && of->params[j].val && of->params[j].name &&
                     of->params[j].n == q->n && !strcmp(of->params[j].name, q->name)) { m = &of->params[j]; break; }
-            if (m) { free(q->val); q->val = m->val; nshared++; break; }
+            if (m) { free(q->val - 2); q->val = m->val; nshared++; break; }
         }
     }
     pthread_mutex_unlock(&g_fx_lock);
@@ -629,8 +647,10 @@ static int state_value(Fx *fx, const FxState *st, uint32_t *v) {
 
 /* Send the shader's named constants (from the effect's parameters), and its
  * samplers' textures and states. */
-/* A parameter's value as k->count float4 registers (out has room for them). */
-static void param_regs(const FxConst *k, const FxParam *p, float *out) {
+/* A parameter's value as k->count float4 registers (out has room for them).  Compiled twice, floats (nearly all) then
+ * needing no look at the type for each number. */
+static inline __attribute__((always_inline)) void param_regs_as(const FxConst *k, const FxParam *p, float *out, int isf) {
+    #define VAL(v) (isf ? ((union { uint32_t u; float f; }){ .u = (v) }).f : as_float(p, (v)))
     memset(out, 0, (size_t)k->count * 16);
     uint32_t per = p->rows * p->cols, ne = p->elements ? p->elements : 1, reg = 0;
     for (uint32_t e = 0; e < ne && reg < k->count; e++) {
@@ -638,16 +658,62 @@ static void param_regs(const FxConst *k, const FxParam *p, float *out) {
         if (p->cls == 2 && k->cls == 3) {             /* matrix, one register per column */
             for (uint32_t col = 0; col < p->cols && col < (k->cols ? k->cols : 4u) && reg < k->count; col++, reg++)
                 for (uint32_t row = 0; row < p->rows && row < 4; row++)
-                    out[reg * 4 + row] = as_float(p, v[row * p->cols + col]);
+                    out[reg * 4 + row] = VAL(v[row * p->cols + col]);
         } else if (p->cls == 2) {                     /* matrix, one register per row */
             for (uint32_t row = 0; row < p->rows && row < (k->rows ? k->rows : 4u) && reg < k->count; row++, reg++)
                 for (uint32_t col = 0; col < p->cols && col < 4; col++)
-                    out[reg * 4 + col] = as_float(p, v[row * p->cols + col]);
+                    out[reg * 4 + col] = VAL(v[row * p->cols + col]);
         } else {
-            for (uint32_t q = 0; q < per && q < 4; q++) out[reg * 4 + q] = as_float(p, v[q]);
+            for (uint32_t q = 0; q < per && q < 4; q++) out[reg * 4 + q] = VAL(v[q]);
             reg++;
         }
     }
+    #undef VAL
+}
+static void param_regs(const FxConst *k, const FxParam *p, float *out) {
+    if (p->type == 3) param_regs_as(k, p, out, 1); else param_regs_as(k, p, out, 0);
+}
+
+/* Shader constants went to the device through the game's state manager, once for every constant of every draw.  Its two
+ * methods for them (0x7063e0, 0x706460) only pass the call on to the game's device, so when it is that manager (or
+ * none) and the device has nothing to do but tell the recorder, the recorder is told here. */
+extern int com_constf_direct(void);
+static int constf_direct(const Fx *fx) {
+    if (!com_constf_direct()) return 0;
+    if (!fx->manager || !mem_is_committed(fx->manager) || !mem_is_committed(MR32(fx->manager))) return 1;
+    uint32_t vt = MR32(fx->manager);
+    return MR32(vt + 4u * 14) == 0x007063e0u && MR32(vt + 4u * 18) == 0x00706460u && MR32(0x00bfc10cu) == com_get_device();
+}
+
+/* The state manager keeps the last value of every render state and sampler state (0xabfee8, 0xac0dc8) and does nothing
+ * for the same again; textures and shaders it passes on to the device, where the same again does nothing either.  When
+ * it is that manager, those calls are not made: nearly all of them, some 10,000 in a heavy frame. */
+extern int com_set_direct(void);
+static int mgr_known(const Fx *fx) {
+    if (!fx->manager || !mem_is_committed(fx->manager) || !mem_is_committed(MR32(fx->manager))) return 0;
+    uint32_t vt = MR32(fx->manager);
+    return MR32(vt + 4u * 7) == 0x007064c0u && MR32(vt + 4u * 8) == 0x00706340u && MR32(vt + 4u * 10) == 0x00706500u
+        && MR32(vt + 4u * 13) == 0x007063c0u && MR32(vt + 4u * 17) == 0x00706440u && MR32(0x00bfc10cu) == com_get_device()
+        && com_set_direct();
+}
+static int same_again(int what, const uint32_t *a) {
+    switch (what) {
+    case SM_RS: return a[0] < 256 && MR32(0x00abfee8u + 4u * a[0]) == a[1];
+    case SM_SAMP: return a[0] < 512 && a[1] < 16 && MR32(0x00ac0dc8u + 4u * (a[0] * 13u + a[1])) == a[2];
+    case SM_TEX: return gpu_rec_tex_same(a[0], a[1]);
+    case SM_VS: case SM_PS: return gpu_rec_shader_same(what == SM_PS, a[0]);
+    }
+    return 0;
+}
+static void sm_new(CPU *c, Fx *fx, int known, int what, int n, const uint32_t *a) {
+    if (known) {
+#ifdef GR_CHECK
+        static unsigned long all, left; all++; left += (unsigned long)same_again(what, a);
+        if (all % 5000000 == 0) fprintf(stderr, "GRCHECK: %lu of %lu state calls could be left out\n", left, all);
+#endif
+        if (same_again(what, a)) return;
+    }
+    sm(c, fx, what, n, a);
 }
 
 /* ---- preshader VM ----------------------------------------------------------
@@ -658,7 +724,7 @@ static void param_regs(const FxConst *k, const FxParam *p, float *out) {
  * register's table and offset), the table and the component offset.  Tables:
  * 1 literals, 2 inputs, 4 outputs (the shader's float constants), 7 temps. */
 enum { PR_REGS = 256 * 4 };
-typedef struct { float in[PR_REGS], tmp[PR_REGS], out[PR_REGS]; uint8_t written[256]; } PresRegs;
+typedef struct PresRegs { float in[PR_REGS], tmp[PR_REGS], out[PR_REGS]; uint8_t written[256]; } PresRegs;
 
 static float *pres_slot(FxPres *pr, PresRegs *r, uint32_t table, uint32_t off) {
     static float zero;
@@ -767,29 +833,43 @@ static int pres_run(FxPres *pr, PresRegs *r) {
 
 /* Run a shader's preshader on the current parameter values and upload every
  * float constant register it wrote. */
-static void upload_pres(CPU *c, Fx *fx, FxShader *sh) {
+static void upload_pres(CPU *c, Fx *fx, FxShader *sh, int direct) {
     FxPres *pr = sh->pres;
     if (!pr) return;
-    PresRegs *r = calloc(1, sizeof *r);
-    if (!r) return;
-    for (int i = 0; i < pr->nin; i++) {
-        FxConst *k = &pr->in[i];
-        if (k->param < 0 || k->regset != 2 || !k->count || k->reg + k->count > 256) continue;
-        FxParam *p = &fx->params[k->param];
-        if (p->val) param_regs(k, p, r->in + k->reg * 4);
+    int same = pr->kept != NULL && pr->nin <= 32;
+    for (int i = 0; i < pr->nin && i < 32; i++) {
+        const FxConst *k = &pr->in[i];
+        uint64_t v = k->param >= 0 && fx->params[k->param].val ? *val_ver(fx->params[k->param].val) : 0;
+        if (pr->seen[i] != v) { pr->seen[i] = v; same = 0; }
     }
-    if (pres_run(pr, r)) {
-        for (uint32_t reg = 0; reg < 256; ) {
-            if (!r->written[reg]) { reg++; continue; }
-            uint32_t end = reg;
-            while (end < 256 && r->written[end]) end++;
-            memcpy(g_mem + fx->scratch, r->out + reg * 4, (end - reg) * 16);
-            uint32_t a[3] = { reg, fx->scratch, end - reg };
-            sm(c, fx, sh->is_ps ? SM_PSF : SM_VSF, 3, a);
-            reg = end;
+    PresRegs *r = pr->kept;
+    if (!same) {
+        if (r) memset(r, 0, sizeof *r); else r = calloc(1, sizeof *r);
+        pr->kept = NULL;
+        if (!r) return;
+        for (int i = 0; i < pr->nin; i++) {
+            FxConst *k = &pr->in[i];
+            if (k->param < 0 || k->regset != 2 || !k->count || k->reg + k->count > 256) continue;
+            FxParam *p = &fx->params[k->param];
+            if (p->val) param_regs(k, p, r->in + k->reg * 4);
         }
+        if (!pres_run(pr, r)) { free(r); return; }
+        pr->kept = r; pr->ver = __atomic_add_fetch(&g_val_ver, 1, __ATOMIC_RELAXED);
     }
-    free(r);
+    for (uint32_t reg = 0; reg < 256; ) {
+        if (!r->written[reg]) { reg++; continue; }
+        uint32_t end = reg;
+        while (end < 256 && r->written[end]) end++;
+        if (direct) {
+            const uint64_t tag = pr->ver << 20;
+            if (!gpu_rec_const_same(sh->is_ps, reg, end - reg, tag)) gpu_rec_constf(sh->is_ps, reg, end - reg, r->out + reg * 4, tag);
+            reg = end; continue;
+        }
+        memcpy(g_mem + fx->scratch, r->out + reg * 4, (end - reg) * 16);
+        uint32_t a[3] = { reg, fx->scratch, end - reg };
+        sm(c, fx, sh->is_ps ? SM_PSF : SM_VSF, 3, a);
+        reg = end;
+    }
 }
 
 /* cfScaleUVs scales the car effects' compressed texture coordinates (the
@@ -809,13 +889,57 @@ static void uv_scale_standin(const FxConst *k, float *regs) {
     if (on && regs[0] == 0.0f && !strcmp(k->name, "cfScaleUVs")) regs[0] = 1.0f;
 }
 
-static void upload(CPU *c, Fx *fx, FxShader *sh) {
-    if (!sh) return;
+static uint32_t tag_low(const FxConst *k, const FxParam *p) {
+    /* what the registers would get depends on the value, the first register and the constant's shape */
+    return (k->reg & 255u) << 11 | (k->cls == 3 ? 1024u : 0) | (p->cls == 2 ? 512u : 0) | (p->cols & 7u) << 6 | (k->cols & 7u) << 3 | (k->rows & 7u);
+}
+
+/* Parameters and their values stay where they are once an effect is loaded, so this is done once. */
+static void quick_make(Fx *fx, FxShader *sh) {
+    sh->nquick = -1;
+    if (sh->nconst > 255) return;
+    sh->quick = calloc((size_t)sh->nconst + 1, sizeof *sh->quick); sh->rest = calloc((size_t)sh->nconst + 1, 1);
+    if (!sh->quick || !sh->rest) return;
+    int n = 0;
     for (int i = 0; i < sh->nconst; i++) {
-        FxConst *k = &sh->consts[i];
+        const FxConst *k = &sh->consts[i];
+        if (k->param < 0) continue;
+        const FxParam *p = &fx->params[k->param];
+        if (k->regset == 2 && p->val && k->count && k->count <= 256) {
+            if (k->reg > 255) return;
+            sh->quick[n++] = (FxQuick){ val_ver(p->val), tag_low(k, p), (uint8_t)k->reg, (uint8_t)i, k->count };
+        } else if (k->regset == 3 && p->states) sh->rest[sh->nrest++] = (uint8_t)i;
+    }
+    sh->nquick = n;
+}
+
+static void upload(CPU *c, Fx *fx, FxShader *sh, int direct, int known) {
+    if (!sh) return;
+    if (direct && !sh->quick) quick_make(fx, sh);
+    const int quick = direct && sh->nquick >= 0;
+    if (quick) for (const FxQuick *q = sh->quick, *e = q + sh->nquick; q < e; q++) {
+        uint64_t tag = *q->ver << 20 | q->low;
+        if (gpu_rec_const_same(sh->is_ps, q->reg, q->count, tag)) continue;
+        const FxConst *k = &sh->consts[q->i];
+        float regs[256 * 4];
+        param_regs(k, &fx->params[k->param], regs);
+        uv_scale_standin(k, regs);
+        gpu_rec_constf(sh->is_ps, k->reg, k->count, regs, tag);
+    }
+    for (int j = 0, n = quick ? sh->nrest : sh->nconst; j < n; j++) {
+        FxConst *k = &sh->consts[quick ? sh->rest[j] : j];
         if (k->param < 0) continue;
         FxParam *p = &fx->params[k->param];
         if (k->regset == 2 && p->val && k->count && k->count <= 256) {
+            if (direct) {
+                uint64_t tag = *val_ver(p->val) << 20 | tag_low(k, p);
+                if (gpu_rec_const_same(sh->is_ps, k->reg, k->count, tag)) continue;
+                float regs[256 * 4];
+                param_regs(k, p, regs);
+                uv_scale_standin(k, regs);
+                gpu_rec_constf(sh->is_ps, k->reg, k->count, regs, tag);
+                continue;
+            }
             param_regs(k, p, (float *)(g_mem + fx->scratch));
             uv_scale_standin(k, (float *)(g_mem + fx->scratch));
             uint32_t a[3] = { k->reg, fx->scratch, k->count };
@@ -827,36 +951,37 @@ static void upload(CPU *c, Fx *fx, FxShader *sh) {
                 if (st->op == 164) {
                     if (st->kind == ST_REF && st->ref >= 0) {
                         uint32_t a[2] = { stage, fx->params[st->ref].tex };
-                        sm(c, fx, SM_TEX, 2, a);
+                        sm_new(c, fx, known, SM_TEX, 2, a);
                     }
                 } else if (st->op >= 165 && st->op <= 177) {
                     uint32_t a[3] = { stage, st->op - 164u, 0 };
-                    if (state_value(fx, st, &a[2])) sm(c, fx, SM_SAMP, 3, a);
+                    if (state_value(fx, st, &a[2])) sm_new(c, fx, known, SM_SAMP, 3, a);
                 }
             }
         }
     }
-    upload_pres(c, fx, sh);
+    upload_pres(c, fx, sh, direct);
 }
 
 static void apply_pass(CPU *c, Fx *fx, FxPass *ps, int states) {
+    const int direct = constf_direct(fx), known = mgr_known(fx);
     if (states) {
         for (uint32_t i = 0; i < ps->nstates; i++) {
             FxState *st = &ps->states[i];
             if (st->kind == ST_SHADER) {
                 uint32_t a[1] = { st->sh->obj };
-                sm(c, fx, st->sh->is_ps ? SM_PS : SM_VS, 1, a);
+                sm_new(c, fx, known, st->sh->is_ps ? SM_PS : SM_VS, 1, a);
             } else if (st->kind == ST_CONST && (st->op == 146 || st->op == 147)) {
                 uint32_t a[1] = { 0 };                        /* `PixelShader = NULL` */
-                sm(c, fx, st->op == 147 ? SM_PS : SM_VS, 1, a);
+                sm_new(c, fx, known, st->op == 147 ? SM_PS : SM_VS, 1, a);
             } else if (rs_of(st->op) >= 0) {
                 uint32_t a[2] = { (uint32_t)rs_of(st->op), 0 };
-                if (state_value(fx, st, &a[1])) sm(c, fx, SM_RS, 2, a);
+                if (state_value(fx, st, &a[1])) sm_new(c, fx, known, SM_RS, 2, a);
             }
         }
     }
-    upload(c, fx, ps->vs);
-    upload(c, fx, ps->ps);
+    upload(c, fx, ps->vs, direct, known);
+    upload(c, fx, ps->ps, direct, known);
 }
 
 /* ---- the interface ------------------------------------------------------- */
@@ -978,12 +1103,15 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
             if (off > 4u * n) off = 4u * n;
             if (bytes > 4u * n - off) bytes = 4u * n - off;
             if (!mem_range_committed(A(2), bytes)) { r = D3DERR_INVALIDCALL; break; }
-            if (m == 78 && bytes == 64 && getenv("PROSTREET_FXLOG")) {
+            static int fxlog = -1;
+            if (fxlog < 0) fxlog = getenv("PROSTREET_FXLOG") != NULL;
+            if (m == 78 && bytes == 64 && fxlog) {
                 const float *f = (const float *)(g_mem + A(2));
                 fprintf(stderr, "fx: %s.%s raw matrix, caller %08x:", fx->name, p->name, MR32(c->esp + 4 * 5 + 0x0));
                 for (int i = 0; i < 16; i++) fprintf(stderr, "%s%.3f", i % 4 ? " " : " | ", f[i]);
                 fprintf(stderr, "\n");
             }
+            uint32_t chg = 0;
             if (m == 21) memcpy(g_mem + A(2), dst, bytes);
             else if (m == 78 && p->cls == 2 && p->rows == p->cols && !(off & 3)) {
                 /* SetRawValue takes a matrix in the layout the shader's registers
@@ -991,19 +1119,26 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
                  * SetMatrix does: the game sets all its matrices this way.  Values
                  * are kept row-major here, so store the transpose. */
                 uint32_t dim = p->cols, per = dim * dim;
+                if (dim == 4 && !(off & 63) && !(bytes & 63)) {          /* whole 4x4 matrices: nearly every call */
+                    for (uint32_t i = 0; i < bytes; i += 64) for (uint32_t w = 0; w < 16; w++) {
+                        uint32_t *to = &dst[(off + i) / 4 + (w & 3) * 4 + (w >> 2)], v = MR32(A(2) + i + 4 * w);
+                        chg |= *to ^ v; *to = v;
+                    }
+                } else
                 for (uint32_t i = 0; i + 4 <= bytes; i += 4) {
                     uint32_t j = (off + i) / 4, e = j / per, w = j % per;
-                    dst[e * per + (w % dim) * dim + w / dim] = MR32(A(2) + i);
+                    dst[e * per + (w % dim) * dim + w / dim] = MR32(A(2) + i); chg = 1;
                 }
             }
-            else memcpy((uint8_t *)dst + off, g_mem + A(2), bytes);
-            if (m != 21 && !strcasecmp(p->name, "cvBlurParams")) memset(dst, 0, 4u * n);
+            else if (memcmp((uint8_t *)dst + off, g_mem + A(2), bytes)) { memcpy((uint8_t *)dst + off, g_mem + A(2), bytes); chg = 1; }
+            if (m != 21 && p->blur) { memset(dst, 0, 4u * n); chg = 1; }
+            if (chg) val_written(p->val);
         } else if (m != 78 && resolve(fx, A(1), &ref) && ref.p && ref.p->cls == 4 && A(2) && mem_is_committed(A(2))) {
             if (m == 20) ref.p->tex = MR32(A(2)); else MR32(A(2)) = ref.p->tex;   /* a texture as a value */
         } else r = D3DERR_INVALIDCALL;
         break;
     case 22: case 26: case 30:                                /* SetBool, SetInt, SetFloat */
-        if ((p = num_param(fx, A(1), &dst, &n))) set_comp(p, dst, m == 22 ? 1 : m == 26 ? 2 : 3, !strcasecmp(p->name, "cvBlurParams") ? 0 : A(2));
+        if ((p = num_param(fx, A(1), &dst, &n))) { set_comp(p, dst, m == 22 ? 1 : m == 26 ? 2 : 3, p->blur ? 0 : A(2)); val_written(p->val); }
         else r = D3DERR_INVALIDCALL;
         break;
     case 23: case 27: case 31:                                /* GetBool, GetInt, GetFloat */
@@ -1018,6 +1153,7 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
                 if (get) MR32(A(2) + 4 * i) = get_comp(p, dst[i], kind);
                 else set_comp(p, &dst[i], kind, MR32(A(2) + 4 * i));
             }
+            if (!get) val_written(p->val);
         } else r = D3DERR_INVALIDCALL;
         break;
     case 34: case 35: case 36: case 37:                       /* Set/GetVector, Set/GetVectorArray */
@@ -1028,8 +1164,9 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
             for (uint32_t e = 0; e < cnt && (e + 1) * per <= n; e++)
                 for (uint32_t q = 0; q < comps; q++) {
                     if (m & 1) MR32(A(2) + 16 * e + 4 * q) = get_comp(p, dst[e * per + q], 3);
-                    else set_comp(p, &dst[e * per + q], 3, !strcasecmp(p->name, "cvBlurParams") ? 0 : MR32(A(2) + 16 * e + 4 * q));
+                    else set_comp(p, &dst[e * per + q], 3, p->blur ? 0 : MR32(A(2) + 16 * e + 4 * q));
                 }
+            if (!(m & 1)) val_written(p->val);
         } else r = D3DERR_INVALIDCALL;
         break;
     case 38: case 39: case 40: case 41: case 42: case 43:     /* matrices; 44-49 the transposed forms */
@@ -1050,6 +1187,7 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
                     else if (in) set_comp(p, &dst[e * per + row * p->cols + col], 3, MR32(g));
                 }
             }
+            if (!get) val_written(p->val);
         } else r = D3DERR_INVALIDCALL;
         break;
     case 50: break;                                           /* SetString */
