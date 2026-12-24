@@ -978,7 +978,9 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
             if (off > 4u * n) off = 4u * n;
             if (bytes > 4u * n - off) bytes = 4u * n - off;
             if (!mem_range_committed(A(2), bytes)) { r = D3DERR_INVALIDCALL; break; }
-            if (m == 78 && bytes == 64 && getenv("PROSTREET_FXLOG")) {
+            static int fxlog = -1;
+            if (fxlog < 0) fxlog = getenv("PROSTREET_FXLOG") != NULL;
+            if (m == 78 && bytes == 64 && fxlog) {
                 const float *f = (const float *)(g_mem + A(2));
                 fprintf(stderr, "fx: %s.%s raw matrix, caller %08x:", fx->name, p->name, MR32(c->esp + 4 * 5 + 0x0));
                 for (int i = 0; i < 16; i++) fprintf(stderr, "%s%.3f", i % 4 ? " " : " | ", f[i]);

@@ -43,10 +43,10 @@ int gamefix_hook(CPU *c, uint32_t ip) {
     /* Patch 1.1 caps races at 30 fps: the main loop's limiter (sub_004b41f0)
      * busy-waits until 33.3 ms (the float at 0x009faaf0, used by nothing
      * else) have passed since the last frame.  ThirteenAG's NFS ProStreet
-     * FusionFix removes the wait; here it is shortened to 60 fps, the rate of
-     * the game's own simulation steps (1/60 s), so those need no change. */
+     * FusionFix removes the wait, and so does this (a wait of 0 ms).  The lap clock kept real time and the car
+     * accelerated as at 60 fps with races running at about 90. */
     case HOOK_SITE(0x004b42a0):
-        if (fixes_on()) { float ms = 1000.0f / 60.0f; uint32_t bits; memcpy(&bits, &ms, 4); MR32(0x009faaf0u) = bits; }
+        if (fixes_on()) { float ms = 0.0f; uint32_t bits; memcpy(&bits, &ms, 4); MR32(0x009faaf0u) = bits; }
         return 1;
     /* TrackStreamer::HandleLoading (sub_00748820): for one section (2500) it
      * sets the local flag [esp+0x13] and then allocates the section from the
