@@ -500,6 +500,10 @@ uint32_t com_directsoundcreate(uint32_t ppDS) {
 extern int sw_enabled(void);
 extern void sw_dev_call(CPU *c, const char *nm);
 
+/* The call's name against a literal.  The dispatcher below is one long chain of these, and calling strcmp for each took
+ * 35-43% of the game threads in a browser profile: the length (the name's taken once per call, the literal's known
+ * when compiling) rules nearly every branch out without a call. */
+#define MTH(lit) (nml == sizeof(lit) - 1 && !__builtin_memcmp(nm, lit, sizeof(lit) - 1))
 int com_call(CPU *c, uint32_t magic) {
     POP32(c->eip);
     uint32_t iface = (magic >> 16) & 0xFFFu;
@@ -515,6 +519,7 @@ int com_call(CPU *c, uint32_t magic) {
     int nargs = (int)M->nargs;
     uint32_t r = 0;
     const char *nm = M->name;
+    const size_t nml = __builtin_strlen(nm);
 
     /* IUnknown methods common to all interfaces */
     if (m == 0) { /* QueryInterface(this, riid, ppv) */
@@ -541,11 +546,11 @@ int com_call(CPU *c, uint32_t magic) {
         }
     } else if (iface == IF_DEV && sw_enabled() && (sw_dev_call(c, nm), 0)) {
     } else if (iface == IF_D3D9) {
-        if (!strcmp(nm, "GetDeviceCaps")) {
+        if (MTH("GetDeviceCaps")) {
             uint32_t pc = COM_A(3);
             if (pc) fill_caps(pc);
             r = 0;
-        } else if (!strcmp(nm, "GetAdapterIdentifier")) {
+        } else if (MTH("GetAdapterIdentifier")) {
             uint32_t p = COM_A(3);
             if (p) {
                 mem_commit(p, 1100);
@@ -561,12 +566,12 @@ int com_call(CPU *c, uint32_t magic) {
                 MR32(p + 1096) = 1u;
             }
             r = 0;
-        } else if (!strcmp(nm, "GetAdapterCount")) {
+        } else if (MTH("GetAdapterCount")) {
             r = 1;
-        } else if (!strcmp(nm, "GetAdapterModeCount")) {
+        } else if (MTH("GetAdapterModeCount")) {
             uint32_t fmt = COM_A(2);
             r = (fmt == 22 || fmt == 0) ? 6u : 0u;
-        } else if (!strcmp(nm, "EnumAdapterModes")) {
+        } else if (MTH("EnumAdapterModes")) {
             static const struct { uint32_t w, h; } modes[] = {
                 { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1600, 900 }, { 1920, 1080 }, { 2560, 1440 },
             };
@@ -580,21 +585,21 @@ int com_call(CPU *c, uint32_t magic) {
                 }
                 r = 0;
             }
-        } else if (!strcmp(nm, "GetAdapterDisplayMode")) {
+        } else if (MTH("GetAdapterDisplayMode")) {
             uint32_t pm = COM_A(2);
             if (pm) {
                 mem_commit(pm, 16);
                 MR32(pm) = g_bb_w; MR32(pm + 4) = g_bb_h; MR32(pm + 8) = 60; MR32(pm + 12) = 22;
             }
             r = 0;
-        } else if (!strcmp(nm, "CheckDeviceType") || !strcmp(nm, "CheckDeviceFormat") ||
-                   !strcmp(nm, "CheckDepthStencilMatch") || !strcmp(nm, "CheckDeviceFormatConversion")) {
+        } else if (MTH("CheckDeviceType") || MTH("CheckDeviceFormat") ||
+                   MTH("CheckDepthStencilMatch") || MTH("CheckDeviceFormatConversion")) {
             r = 0;
-        } else if (!strcmp(nm, "CheckDeviceMultiSampleType")) {
+        } else if (MTH("CheckDeviceMultiSampleType")) {
             uint32_t q = COM_A(6);
             if (q && mem_is_committed(q)) MR32(q) = 1;
             r = 0;
-        } else if (!strcmp(nm, "CreateDevice")) {
+        } else if (MTH("CreateDevice")) {
             if (!g_dev) g_dev = com_new(IF_DEV, 256);
             uint32_t pp = COM_A(6);
             /* D3DPRESENT_PARAMETERS: BackBufferWidth, BackBufferHeight first */
@@ -615,25 +620,25 @@ int com_call(CPU *c, uint32_t magic) {
             r = 0;
         }
     } else if (iface == IF_DEV) {
-        if (!strcmp(nm, "GetDeviceCaps")) {
+        if (MTH("GetDeviceCaps")) {
             uint32_t pc = COM_A(1);
             if (pc) fill_caps(pc);
             r = 0;
-        } else if (!strcmp(nm, "GetCreationParameters")) {
+        } else if (MTH("GetCreationParameters")) {
             uint32_t p = COM_A(1);
             if (p) {
                 mem_commit(p, 16);
                 MR32(p) = 0; MR32(p + 4) = 1; MR32(p + 8) = 0; MR32(p + 12) = 0x40;
             }
             r = 0;
-        } else if (!strcmp(nm, "GetDisplayMode")) {
+        } else if (MTH("GetDisplayMode")) {
             uint32_t pm = COM_A(2);
             if (pm) {
                 mem_commit(pm, 16);
                 MR32(pm) = g_bb_w; MR32(pm + 4) = g_bb_h; MR32(pm + 8) = 60; MR32(pm + 12) = 22;
             }
             r = 0;
-        } else if (!strcmp(nm, "CreateTexture")) {
+        } else if (MTH("CreateTexture")) {
             /* (this, Width, Height, Levels, Usage, Format, Pool, ppTexture, pSharedHandle) */
             uint32_t pp = COM_A(7);
             uint32_t tex = tex_new(IF_TEX, COM_A(1), COM_A(2), COM_A(3), COM_A(5), 1);
@@ -641,7 +646,7 @@ int com_call(CPU *c, uint32_t magic) {
             MR32(tex + R_USAGE) = COM_A(4);
             if (pp && mem_is_committed(pp)) MR32(pp) = tex;
             r = 0;
-        } else if (!strcmp(nm, "CreateCubeTexture")) {
+        } else if (MTH("CreateCubeTexture")) {
             /* (this, EdgeLength, Levels, Usage, Format, Pool, ppCubeTexture, pSharedHandle) */
             uint32_t pp = COM_A(6);
             uint32_t tex = tex_new(IF_CUBETEX, COM_A(1), COM_A(1), COM_A(2), COM_A(4), 6);
@@ -649,7 +654,7 @@ int com_call(CPU *c, uint32_t magic) {
             MR32(tex + R_USAGE) = COM_A(3);
             if (pp && mem_is_committed(pp)) MR32(pp) = tex;
             r = 0;
-        } else if (!strcmp(nm, "CreateVertexBuffer") || !strcmp(nm, "CreateIndexBuffer")) {
+        } else if (MTH("CreateVertexBuffer") || MTH("CreateIndexBuffer")) {
             /* (this, Length, Usage, FVF|Format, Pool, ppBuffer, pSharedHandle) */
             uint32_t obj = com_new(nm[6] == 'V' ? IF_VB : IF_IB, 64);
             if (!obj) { r = E_OUTOFMEM; goto out; }
@@ -659,22 +664,22 @@ int com_call(CPU *c, uint32_t magic) {
             uint32_t pp = COM_A(5);
             if (pp && mem_is_committed(pp)) MR32(pp) = obj;
             r = 0;
-        } else if (!strcmp(nm, "CreateRenderTarget") || !strcmp(nm, "CreateDepthStencilSurface")) {
+        } else if (MTH("CreateRenderTarget") || MTH("CreateDepthStencilSurface")) {
             /* (this, Width, Height, Format, MultiSample, Quality, Lockable|Discard, ppSurface, pSharedHandle) */
             uint32_t pp = COM_A(7);
             if (pp && mem_is_committed(pp) && (MR32(pp) = surf_new(COM_A(1), COM_A(2), COM_A(3), 0, 0))) MR32(MR32(pp) + R_USAGE) = nm[6] == 'R' ? 1u : 2u;
             r = 0;
-        } else if (!strcmp(nm, "CreateStateBlock")) {
+        } else if (MTH("CreateStateBlock")) {
             uint32_t pp = COM_A(2);
             uint32_t o = com_new(IF_STATEBLOCK, 64);
             if (pp && mem_is_committed(pp)) MR32(pp) = o;
             r = o ? 0 : E_OUTOFMEM;
-        } else if (!strcmp(nm, "CreateQuery")) {
+        } else if (MTH("CreateQuery")) {
             uint32_t pp = COM_A(2);
             uint32_t o = com_new(IF_QUERY, 64);
             if (pp && mem_is_committed(pp)) MR32(pp) = o;
             r = o ? 0 : E_OUTOFMEM;
-        } else if (!strcmp(nm, "CreateVertexDeclaration")) {
+        } else if (MTH("CreateVertexDeclaration")) {
             /* keep a copy of the D3DVERTEXELEMENT9 array (8 bytes each, ends at stream 0xFF) */
             uint32_t el = COM_A(1), pp = COM_A(2), n = 0, obj = com_new(IF_VDECL, 64);
             while (el && n < 64 && mem_is_committed(el + 8 * n + 7) && MR16(el + 8 * n) != 0xFF) n++;
@@ -684,7 +689,7 @@ int com_call(CPU *c, uint32_t magic) {
             }
             if (pp && mem_is_committed(pp)) MR32(pp) = obj;
             r = 0;
-        } else if (!strcmp(nm, "CreateVertexShader") || !strcmp(nm, "CreatePixelShader")) {
+        } else if (MTH("CreateVertexShader") || MTH("CreatePixelShader")) {
             /* keep a copy of the bytecode, up to its END token */
             uint32_t fn = COM_A(1), pp = COM_A(2), n = 0, obj = 0;
             while (fn && n < 65536 && mem_is_committed(fn + 4 * n + 3) && MR32(fn + 4 * n) != 0x0000FFFFu) {
@@ -698,36 +703,36 @@ int com_call(CPU *c, uint32_t magic) {
             if (!obj) obj = com_new(IF_VSHADER, 64);
             if (pp && mem_is_committed(pp)) MR32(pp) = obj;
             r = 0;
-        } else if (!strcmp(nm, "GetBackBuffer")) {
+        } else if (MTH("GetBackBuffer")) {
             /* (this, iSwapChain, iBackBuffer, Type, ppBackBuffer) */
             if (COM_A(4) && mem_is_committed(COM_A(4))) MR32(COM_A(4)) = dev_backbuffer();
             r = 0;
-        } else if (!strcmp(nm, "GetRenderTarget")) {
+        } else if (MTH("GetRenderTarget")) {
             if (COM_A(2) && mem_is_committed(COM_A(2))) MR32(COM_A(2)) = g_cur_rt ? g_cur_rt : dev_backbuffer();
             r = 0;
-        } else if (!strcmp(nm, "GetDepthStencilSurface")) {
+        } else if (MTH("GetDepthStencilSurface")) {
             dev_backbuffer();
             if (COM_A(1) && mem_is_committed(COM_A(1))) MR32(COM_A(1)) = g_cur_ds ? g_cur_ds : g_depth;
             r = 0;
-        } else if (!strcmp(nm, "SetRenderTarget")) {
+        } else if (MTH("SetRenderTarget")) {
             if (COM_A(1) == 0 && COM_A(2)) g_cur_rt = COM_A(2);
             r = 0;
-        } else if (!strcmp(nm, "SetDepthStencilSurface")) {
+        } else if (MTH("SetDepthStencilSurface")) {
             g_cur_ds = COM_A(1);
             r = 0;
-        } else if (!strcmp(nm, "GetDirect3D")) {
+        } else if (MTH("GetDirect3D")) {
             uint32_t pp = COM_A(1);
             if (pp && mem_is_committed(pp)) MR32(pp) = g_d3d9;
             r = 0;
-        } else if (!strcmp(nm, "BeginScene") || m == 41) {
+        } else if (MTH("BeginScene") || m == 41) {
             static uint64_t s_begin_frames = 0;
             if (++s_begin_frames <= 10 || (s_begin_frames % 300) == 0) {
                 fprintf(stderr, "  [D3D9] BeginScene (frame %llu)\n", (unsigned long long)s_begin_frames);
             }
             r = 0; /* D3D_OK */
-        } else if (!strcmp(nm, "EndScene") || m == 42) {
+        } else if (MTH("EndScene") || m == 42) {
             r = 0; /* D3D_OK */
-        } else if (!strcmp(nm, "Present") || m == 17) {
+        } else if (MTH("Present") || m == 17) {
             static uint64_t s_present_frames = 0;
             g_frame_no++;
             { extern void sw_frame(long); sw_frame((long)g_frame_no); }
@@ -764,9 +769,9 @@ int com_call(CPU *c, uint32_t magic) {
                 }
             }
             r = 0; /* D3D_OK */
-        } else if (!strcmp(nm, "Clear") || m == 43) {
+        } else if (MTH("Clear") || m == 43) {
             r = 0; /* D3D_OK */
-        } else if (!strcmp(nm, "Reset") || m == 16) {
+        } else if (MTH("Reset") || m == 16) {
             uint32_t pp = COM_A(1);
             if (pp && mem_is_committed(pp + 4)) {
                 uint32_t nw = MR32(pp), nh = MR32(pp + 4);
@@ -782,7 +787,7 @@ int com_call(CPU *c, uint32_t magic) {
                 }
             }
             r = 0; /* D3D_OK */
-        } else if (!strcmp(nm, "TestCooperativeLevel") || m == 3) {
+        } else if (MTH("TestCooperativeLevel") || m == 3) {
             r = 0; /* D3D_OK */
         } else {
             r = 0;
@@ -793,17 +798,17 @@ int com_call(CPU *c, uint32_t magic) {
         uint32_t levels = MR32(self + R_LEVELS);
         uint32_t level = COM_A(1u + cube);
         uint32_t index = (cube ? COM_A(1) * levels : 0) + level;
-        if (!strcmp(nm, "GetSurfaceLevel") || !strcmp(nm, "GetCubeMapSurface")) {
+        if (MTH("GetSurfaceLevel") || MTH("GetCubeMapSurface")) {
             uint32_t pp = COM_A(2u + cube);
             if (pp && mem_is_committed(pp)) MR32(pp) = tex_surface(self, index);
             r = 0;
-        } else if (!strcmp(nm, "GetLevelDesc")) {
+        } else if (MTH("GetLevelDesc")) {
             level = COM_A(1);
             fill_surface_desc(COM_A(2), MR32(self + R_FMT), mip(MR32(self + R_W), level), mip(MR32(self + R_H), level), 0);
             r = 0;
-        } else if (!strcmp(nm, "GetLevelCount")) {
+        } else if (MTH("GetLevelCount")) {
             r = levels;
-        } else if (!strcmp(nm, "LockRect")) {
+        } else if (MTH("LockRect")) {
             /* (this, [Face,] Level, pLockedRect, pRect, Flags) */
             uint32_t pitch = 0;
             uint32_t data = tex_level(self, index, &pitch);
@@ -816,10 +821,10 @@ int com_call(CPU *c, uint32_t magic) {
         uint32_t self = COM_A(0);
         uint32_t w = MR32(self + R_W), h = MR32(self + R_H), fmt = MR32(self + R_FMT);
         if (!w || !h) { w = g_bb_w; h = g_bb_h; fmt = 22; }  /* a surface the device handed out: the back buffer */
-        if (!strcmp(nm, "GetDesc")) {
+        if (MTH("GetDesc")) {
             fill_surface_desc(COM_A(1), fmt, w, h, MR32(self + R_PARENT) ? 0 : 1 /* D3DUSAGE_RENDERTARGET */);
             r = 0;
-        } else if (!strcmp(nm, "LockRect")) {
+        } else if (MTH("LockRect")) {
             /* (this, pLockedRect, pRect, Flags) */
             uint32_t pitch = 0, size = 0, data;
             if (MR32(self + R_PARENT)) {
@@ -838,7 +843,7 @@ int com_call(CPU *c, uint32_t magic) {
         }
     } else if (iface == IF_VB || iface == IF_IB) {
         uint32_t self = COM_A(0);
-        if (!strcmp(nm, "Lock")) {
+        if (MTH("Lock")) {
             /* (this, OffsetToLock, SizeToLock, ppbData, Flags) */
             uint32_t offset = COM_A(1), ppb = COM_A(3);
             pthread_mutex_lock(&g_com_lock);
@@ -847,7 +852,7 @@ int com_call(CPU *c, uint32_t magic) {
             pthread_mutex_unlock(&g_com_lock);
             if (ppb && mem_is_committed(ppb)) MR32(ppb) = buf ? buf + offset : 0;
             r = buf ? 0 : 0x8876086Cu;
-        } else if (!strcmp(nm, "GetDesc")) {
+        } else if (MTH("GetDesc")) {
             uint32_t pd = COM_A(1);
             if (pd && mem_is_committed(pd)) {
                 mem_commit(pd, 24);
@@ -863,7 +868,7 @@ int com_call(CPU *c, uint32_t magic) {
             r = 0;
         }
     } else if (iface == IF_DI8) {
-        if (!strcmp(nm, "CreateDevice")) {
+        if (MTH("CreateDevice")) {
             /* (this, rguid, ppDevice, pUnkOuter); remember which system device it is */
             uint32_t rguid = COM_A(1), pp = COM_A(2);
             uint32_t dev = com_new(IF_DIDEV, 64);
@@ -871,7 +876,7 @@ int com_call(CPU *c, uint32_t magic) {
             MR32(dev + 4) = (rguid && mem_is_committed(rguid) && MR8(rguid) == 0x60) ? 0x12u : 0x13u;
             if (pp && mem_is_committed(pp)) MR32(pp) = dev;
             r = 0;
-        } else if (!strcmp(nm, "EnumDevices")) {
+        } else if (MTH("EnumDevices")) {
             /* (this, dwDevType, lpCallback, pvRef, dwFlags)
              * BOOL CALLBACK cb(const DIDEVICEINSTANCEA *, void *pvRef), stdcall.
              * Report the system keyboard and mouse: with no device at all the
@@ -910,7 +915,7 @@ int com_call(CPU *c, uint32_t magic) {
         }
     } else if (iface == IF_DIDEV) {
         uint32_t kind = MR32(COM_A(0) + 4);                           /* 0x13 keyboard, 0x12 mouse */
-        if (!strcmp(nm, "GetCapabilities")) {
+        if (MTH("GetCapabilities")) {
             /* DIDEVCAPS: dwSize, dwFlags, dwDevType, dwAxes, dwButtons, dwPOVs, ... */
             uint32_t p = COM_A(1);
             if (p && mem_is_committed(p)) {
@@ -921,7 +926,7 @@ int com_call(CPU *c, uint32_t magic) {
                 MR32(p + 20) = 0;
             }
             r = 0;
-        } else if (!strcmp(nm, "GetDeviceState")) {
+        } else if (MTH("GetDeviceState")) {
             uint32_t sz = COM_A(1);
             uint32_t p = COM_A(2);
             /* DIMOUSESTATE(2) 16/20, keyboard 256, DIJOYSTATE2 272 bytes */
@@ -979,7 +984,7 @@ int com_call(CPU *c, uint32_t magic) {
                 }
                 r = 0;
             }
-        } else if (!strcmp(nm, "GetDeviceData")) {
+        } else if (MTH("GetDeviceData")) {
             static int logged;
             if (!logged++) fprintf(stderr, "dinput: GetDeviceData first call at frame %lu (kind %#x)\n", (unsigned long)g_frame_no, kind);
             uint32_t pq = COM_A(2);
@@ -990,7 +995,7 @@ int com_call(CPU *c, uint32_t magic) {
         }
     } else if (iface == IF_DS) {
         /* No audio output yet: buffers are plain guest memory that is never played. */
-        if (!strcmp(nm, "CreateSoundBuffer")) {
+        if (MTH("CreateSoundBuffer")) {
             uint32_t desc = COM_A(1), pp = COM_A(2);
             /* DSBUFFERDESC: dwSize, dwFlags, dwBufferBytes, dwReserved, lpwfxFormat */
             uint32_t len = (desc && mem_is_committed(desc)) ? MR32(desc + 8) : 0;
@@ -1010,7 +1015,7 @@ int com_call(CPU *c, uint32_t magic) {
             plat_audio_create(obj, MR32(obj + 32), MR32(obj + 28) & 0xffff, MR32(obj + 28) >> 16, len);
             if (pp && mem_is_committed(pp)) MR32(pp) = obj;
             r = 0;
-        } else if (!strcmp(nm, "GetCaps")) {
+        } else if (MTH("GetCaps")) {
             /* DSCAPS: keep the caller's dwSize; a software device with no hardware
              * mixing.  The game takes its usable sample rates from the secondary
              * range (sub_008cbeb0), so a zero range leaves it with no rate at all. */
@@ -1026,11 +1031,11 @@ int com_call(CPU *c, uint32_t magic) {
                 }
             }
             r = 0;
-        } else if (!strcmp(nm, "GetSpeakerConfig")) {
+        } else if (MTH("GetSpeakerConfig")) {
             uint32_t p = COM_A(1);
             if (p && mem_is_committed(p)) MR32(p) = 4; /* DSSPEAKER_STEREO */
             r = 0;
-        } else if (!strcmp(nm, "DuplicateSoundBuffer")) {
+        } else if (MTH("DuplicateSoundBuffer")) {
             uint32_t src = COM_A(1), pp = COM_A(2);
             uint32_t obj = com_new(IF_DSBUF, 64);
             if (!obj) { r = E_OUTOFMEM; goto out; }
@@ -1045,7 +1050,7 @@ int com_call(CPU *c, uint32_t magic) {
     } else if (iface == IF_DSBUF) {
         uint32_t self = COM_A(0);
         uint32_t buf = MR32(self + 4), len = MR32(self + 8);
-        if (!strcmp(nm, "Lock")) {
+        if (MTH("Lock")) {
             /* Lock(this, offset, bytes, ppv1, pcb1, ppv2, pcb2, flags) */
             uint32_t off = COM_A(1), n = COM_A(2), flags = COM_A(7);
             if (!buf || !len) { r = 0x80004005u; goto out; } /* E_FAIL: no buffer behind it */
@@ -1059,8 +1064,8 @@ int com_call(CPU *c, uint32_t magic) {
             if (p2 && mem_is_committed(p2)) MR32(p2) = (n > n1) ? buf : 0;
             if (c2 && mem_is_committed(c2)) MR32(c2) = n - n1;
             r = 0;
-        } else if (!strcmp(nm, "Play") || !strcmp(nm, "Stop") || !strcmp(nm, "SetCurrentPosition") ||
-                   !strcmp(nm, "GetCurrentPosition") || !strcmp(nm, "GetStatus")) {
+        } else if (MTH("Play") || MTH("Stop") || MTH("SetCurrentPosition") ||
+                   MTH("GetCurrentPosition") || MTH("GetStatus")) {
             /* Nothing is played, but the play cursor moves in real time while the
              * buffer is "playing": the game's mixer thread (sub_008c5f20) only
              * mixes, and only drains its command queue, when the cursor has
@@ -1074,14 +1079,14 @@ int com_call(CPU *c, uint32_t magic) {
             if (MR32(self + 16) && len)
                 pos = (uint32_t)((pos + (uint64_t)(now - MR32(self + 24)) * rate / 1000u) % len);
             pos &= ~3u;
-            if (!strcmp(nm, "Play")) {
+            if (MTH("Play")) {
                 if (!MR32(self + 16)) { MR32(self + 16) = 1; MR32(self + 24) = now; plat_audio_play(self, 1); }
-            } else if (!strcmp(nm, "Stop")) {
+            } else if (MTH("Stop")) {
                 if (MR32(self + 16)) plat_audio_play(self, 0);
                 MR32(self + 16) = 0; MR32(self + 20) = pos;
-            } else if (!strcmp(nm, "SetCurrentPosition")) {
+            } else if (MTH("SetCurrentPosition")) {
                 MR32(self + 20) = len ? COM_A(1) % len : 0; MR32(self + 24) = now;
-            } else if (!strcmp(nm, "GetStatus")) {
+            } else if (MTH("GetStatus")) {
                 uint32_t p = COM_A(1);
                 if (p && mem_is_committed(p)) MR32(p) = MR32(self + 16) ? 5u : 0u;  /* PLAYING|LOOPING */
             } else {
@@ -1091,17 +1096,17 @@ int com_call(CPU *c, uint32_t magic) {
                 if (pw && mem_is_committed(pw)) MR32(pw) = len ? (pos + lead) % len : 0;
             }
             r = 0;
-        } else if (!strcmp(nm, "GetCaps")) {
+        } else if (MTH("GetCaps")) {
             /* DSBCAPS: dwSize, dwFlags, dwBufferBytes, dwUnlockTransferRate, dwPlayCpuOverhead */
             uint32_t p = COM_A(1);
             if (p && mem_is_committed(p)) { MR32(p + 4) = 0; MR32(p + 8) = len; MR32(p + 12) = 0; MR32(p + 16) = 0; }
             r = 0;
-        } else if (!strcmp(nm, "GetVolume") ||
-                   !strcmp(nm, "GetPan") || !strcmp(nm, "GetFrequency")) {
+        } else if (MTH("GetVolume") ||
+                   MTH("GetPan") || MTH("GetFrequency")) {
             uint32_t p = COM_A(1);
             if (p && mem_is_committed(p)) MR32(p) = 0;
             r = 0;
-        } else if (!strcmp(nm, "Unlock")) {
+        } else if (MTH("Unlock")) {
             /* Unlock(this, p1, n1, p2, n2): the mixer has written what it
              * locked; the platform layer gets each range (platform.h:
              * natively PROSTREET_WAVDUMP=1 writes it to out/audio/).  The
@@ -1118,7 +1123,7 @@ int com_call(CPU *c, uint32_t magic) {
                 plat_audio_unlock(self, p - buf, g_mem + p, n);
             }
             r = 0;
-        } else if (!strcmp(nm, "GetFormat")) {
+        } else if (MTH("GetFormat")) {
             uint32_t pn = COM_A(3);
             if (pn && mem_is_committed(pn)) MR32(pn) = 0;
             r = 0;
@@ -1127,11 +1132,11 @@ int com_call(CPU *c, uint32_t magic) {
         }
     } else if (iface == IF_EFFECT) {
         extern int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret);
-        if (!strcmp(nm, "SetTexture")) tex_dump(COM_A(2));
+        if (MTH("SetTexture")) tex_dump(COM_A(2));
         if (fx_call(c, COM_A(0), m, &r)) {
             /* a real effect (d3dx_effect.c); what follows is the old stub, kept
              * for an effect whose resource could not be read */
-        } else if (!strcmp(nm, "GetDesc") || m == 3) {
+        } else if (MTH("GetDesc") || m == 3) {
             uint32_t pd = COM_A(1);
             if (pd && mem_is_committed(pd)) {
                 MR32(pd + 0) = 0x009f8ecc; /* Creator = "STANDARD" */
@@ -1140,7 +1145,7 @@ int com_call(CPU *c, uint32_t magic) {
                 MR32(pd + 12) = 0;         /* Functions = 0 */
             }
             r = 0;
-        } else if (!strcmp(nm, "GetTechniqueDesc") || m == 5) {
+        } else if (MTH("GetTechniqueDesc") || m == 5) {
             uint32_t pd = COM_A(2);
             if (pd && mem_is_committed(pd)) {
                 MR32(pd + 0) = 0x009f8ecc; /* Name = "STANDARD" */
@@ -1148,37 +1153,37 @@ int com_call(CPU *c, uint32_t magic) {
                 MR32(pd + 8) = 0;          /* Annotations = 0 */
             }
             r = 0;
-        } else if (!strcmp(nm, "GetInt") || m == 27) {
+        } else if (MTH("GetInt") || m == 27) {
             uint32_t pp = COM_A(2);
             if (pp && mem_is_committed(pp)) MR32(pp) = 0;
             r = 0;
-        } else if (!strcmp(nm, "GetString") || m == 51) {
+        } else if (MTH("GetString") || m == 51) {
             uint32_t pp = COM_A(2);
             if (pp && mem_is_committed(pp)) MR32(pp) = 0x009f8ecc;
             r = 0;
-        } else if (!strcmp(nm, "GetTechniqueByName") || !strcmp(nm, "GetTechnique")) {
+        } else if (MTH("GetTechniqueByName") || MTH("GetTechnique")) {
             r = 0x1000;
-        } else if (!strcmp(nm, "GetParameterByName") || !strcmp(nm, "GetParameter")) {
+        } else if (MTH("GetParameterByName") || MTH("GetParameter")) {
             r = 0x2000;
-        } else if (!strcmp(nm, "FindNextValidTechnique") || !strcmp(nm, "FindNextValidTechnique72")) {
+        } else if (MTH("FindNextValidTechnique") || MTH("FindNextValidTechnique72")) {
             uint32_t pp = COM_A(2);
             if (pp && mem_is_committed(pp)) MR32(pp) = 0x1000;
             r = 0;
-        } else if (!strcmp(nm, "SetTechnique") || !strcmp(nm, "SetTechnique71") || m == 58 || m == 71) {
+        } else if (MTH("SetTechnique") || MTH("SetTechnique71") || m == 58 || m == 71) {
             r = 0;
-        } else if (!strcmp(nm, "Begin") || !strcmp(nm, "Begin75") || m == 63 || m == 75) {
+        } else if (MTH("Begin") || MTH("Begin75") || m == 63 || m == 75) {
             uint32_t pPasses = COM_A(2);
             if (pPasses && mem_is_committed(pPasses)) MR32(pPasses) = 1; /* 1 pass */
             r = 0; /* D3D_OK */
-        } else if (!strcmp(nm, "BeginPass") || !strcmp(nm, "BeginPass77") || !strcmp(nm, "Pass76") || m == 64 || m == 76 || m == 77) {
+        } else if (MTH("BeginPass") || MTH("BeginPass77") || MTH("Pass76") || m == 64 || m == 76 || m == 77) {
             r = 0; /* D3D_OK */
-        } else if (!strcmp(nm, "CommitChanges") || m == 65) {
+        } else if (MTH("CommitChanges") || m == 65) {
             r = 0; /* D3D_OK */
-        } else if (!strcmp(nm, "EndPass") || !strcmp(nm, "EndPass79") || m == 66 || m == 79) {
+        } else if (MTH("EndPass") || MTH("EndPass79") || m == 66 || m == 79) {
             r = 0; /* D3D_OK */
-        } else if (!strcmp(nm, "End") || !strcmp(nm, "End80") || m == 67 || m == 80) {
+        } else if (MTH("End") || MTH("End80") || m == 67 || m == 80) {
             r = 0; /* D3D_OK */
-        } else if (!strcmp(nm, "SetRawValue") || m == 78) {
+        } else if (MTH("SetRawValue") || m == 78) {
             r = 0;
         } else {
             r = 0;

@@ -44,7 +44,7 @@ enum {
     GR_SURF         = 12,  /* id, parent texture (0: none), index in it, w, h, d3dfmt, usage (1 render target, 2 depth,
                             * 4 the device's back buffer) */
     GR_BUF          = 13,  /* id, kind (0 vertex, 1 index), bytes, format (FVF, or D3DFMT_INDEX16 101 / INDEX32 102) */
-    GR_BUF_DATA     = 14,  /* id, offset, bytes; then the bytes (padded to 4) */
+    GR_BUF_DATA     = 14,  /* id, offset, bytes, 0; then the bytes (8-aligned in the ring) */
     GR_DECL         = 15,  /* id, elements; then 8 bytes each: D3DVERTEXELEMENT9 {u16 stream, u16 offset, u8 type,
                             * u8 method, u8 usage, u8 usage index} */
     GR_SHADER       = 16,  /* id, kind (0 vertex, 1 pixel), bytecode bytes, WGSL bytes, error bytes, then sh_wgsl.h

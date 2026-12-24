@@ -140,6 +140,10 @@ typedef struct {
 } Obj;
 static Obj *g_obj; static uint32_t g_nobj, g_objcap;
 
+/* the slot an id is looked for from.  From the product's high bits: ids are aligned addresses, whose products' low
+ * bits are nearly all zero, so they crowded a few slots and every lookup walked further as the session went on. */
+static uint32_t obj_slot(uint32_t id, uint32_t cap) { return (id * 2654435761u) >> (32 - __builtin_ctz(cap)); }
+
 static Obj *obj_get(uint32_t id, int make) {
     if (!id) return NULL;
     if (make && (g_nobj + 1) * 2 > g_objcap) {
@@ -147,14 +151,14 @@ static Obj *obj_get(uint32_t id, int make) {
         Obj *n = calloc(cap, sizeof *n);
         if (!n) return NULL;
         for (uint32_t i = 0; i < g_objcap; i++) if (g_obj[i].id) {
-            uint32_t k = (g_obj[i].id * 2654435761u) & (cap - 1);
+            uint32_t k = obj_slot(g_obj[i].id, cap);
             while (n[k].id) k = (k + 1) & (cap - 1);
             n[k] = g_obj[i];
         }
         free(g_obj); g_obj = n; g_objcap = cap;
     }
     if (!g_objcap) return NULL;
-    uint32_t k = (id * 2654435761u) & (g_objcap - 1);
+    uint32_t k = obj_slot(id, g_objcap);
     while (g_obj[k].id && g_obj[k].id != id) k = (k + 1) & (g_objcap - 1);
     if (g_obj[k].id) return &g_obj[k];
     if (!make) return NULL;
@@ -166,8 +170,9 @@ static void send_bytes(uint32_t op, uint32_t id, uint32_t off, uint32_t addr, ui
     while (n) {
         uint32_t k = n < CHUNK ? n : CHUNK;
         if (!mem_range_committed(addr, k)) return;
-        const uint32_t w[] = { id, off, k };
-        cmd(op, w, 3, g_mem + addr, k);
+        /* 4 words: the bytes start 8-aligned in the ring (see need_buf) */
+        const uint32_t w[] = { id, off, k, 0 };
+        cmd(op, w, 4, g_mem + addr, k);
         off += k; addr += k; n -= k;
     }
 }
@@ -229,6 +234,9 @@ static void need_buf(uint32_t id, uint64_t lo, uint64_t hi) {
     if (hi > o->hi) hi = o->hi;
     if (lo < o->lo) lo = o->lo;
     if (o->hi <= o->lo || lo >= hi || !a) return;
+    /* Whole 8-byte words.  The page copies these out of shared memory, and V8 does that a word at a time only when
+     * source and destination are equally aligned, else byte by byte: 7-8 ms for a race frame's 18 MB, against 1. */
+    lo &= ~7ull; hi = (hi + 7) & ~7ull; if (hi > len) hi = len;
     send_bytes(GR_BUF_DATA, id, (uint32_t)lo, a + (uint32_t)lo, (uint32_t)(hi - lo));
     if (lo <= o->lo && hi >= o->hi) o->lo = o->hi = 0;
     else if (lo <= o->lo) o->lo = (uint32_t)hi;
