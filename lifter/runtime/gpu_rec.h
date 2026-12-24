@@ -79,7 +79,8 @@ enum {
     /* work */
     GR_CLEAR        = 50,  /* flags (D3DCLEAR_*), colour (ARGB), z (f32), stencil, rects; then rects * {l, t, r, b} */
     GR_DRAW         = 51,  /* primitive type, start vertex, primitives */
-    GR_DRAW_INDEXED = 52,  /* primitive type, base vertex (i32), min index, vertices, start index, primitives */
+    GR_DRAW_INDEXED = 52,  /* primitive type, base vertex (i32), min index, vertices (these two from the indices, not as
+                            * the game states them), start index, primitives */
     GR_DRAW_UP      = 53,  /* primitive type, primitives, stride, bytes; then the vertices (padded to 4) */
     GR_DRAW_IUP     = 54,  /* primitive type, min index, vertices, primitives, index format (101/102), stride,
                             * index bytes, vertex bytes; then the indices (padded to 4), then the vertices */

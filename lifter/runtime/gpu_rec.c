@@ -134,12 +134,24 @@ static void cmd(uint32_t op, const uint32_t *w, uint32_t nw, const void *bytes, 
 }
 #define CMD(op, ...) do { const uint32_t w_[] = { __VA_ARGS__ }; cmd((op), w_, sizeof w_ / 4u, NULL, 0); } while (0)
 
+#ifdef GR_CHECK    /* a build for testing: is what each draw reads what the page was sent?  And how the game locks buffers */
+static uint64_t gs_locks, gs_lbytes, gs_whole, gs_sends, gs_sbytes, gs_bad, gs_chk;
+#define GR_STAT_LOCK(lo, hi, len) (gs_locks++, gs_lbytes += (hi) - (lo), gs_whole += (lo) == 0 && (hi) == (len))
+#else
+#define GR_STAT_LOCK(lo, hi, len) ((void)0)
+#define GR_CHECK_BUF(id, o, a, len, lo, hi) ((void)0)
+#endif
+
 /* ---- the objects the stream has defined ------------------------------------ */
 
 typedef struct {
     uint32_t id;
     uint8_t kind, sent;
-    uint32_t lo, hi;                   /* buffer: bytes written since sent (hi 0: none) */
+    uint32_t llo, lhi;                 /* buffer: what is locked now, one span (lhi 0: nothing) */
+    uint8_t relock;                    /* buffer: a piece of what is locked was sent: Unlock marks it again */
+    uint32_t ver;                      /* buffer: goes up when it is written */
+    uint32_t gran;                     /* buffer: pieces of map */
+    uint64_t *map;                     /* buffer: a bit for each piece of GRAN bytes written since it was sent */
     uint64_t dirty;                    /* texture: levels written since sent (bit 63: index 63 and up) */
 } Obj;
 static Obj *g_obj; static uint32_t g_nobj, g_objcap;
@@ -178,6 +190,24 @@ void gpu_rec_redefine(uint32_t id) {
     pthread_mutex_unlock(&g_lock);
 }
 
+#ifdef GR_CHECK
+static struct { uint32_t id; uint8_t *p; } g_chk[4096];
+static uint8_t *chk_of(uint32_t id, uint32_t len) {
+    uint32_t k = (id * 2654435761u) >> 20;
+    while (g_chk[k].id && g_chk[k].id != id) k = (k + 1) & 4095u;
+    if (!g_chk[k].id) { g_chk[k].id = id; g_chk[k].p = calloc(1, len + 8u); }
+    return g_chk[k].p;
+}
+static void gr_check(uint32_t id, uint32_t a, uint32_t len, uint32_t lo, uint32_t hi) {
+    uint8_t *p = chk_of(id, len); gs_chk += hi - lo;
+    if (p && memcmp(p + lo, g_mem + a + lo, hi - lo)) {
+        uint32_t i = lo; while (p[i] == g_mem[a + i]) i++;
+        if (gs_bad++ < 30) fprintf(stderr, "GRCHECK: frame %ld buffer %08x len %u draw reads %u-%u, differs from what was sent at %u\n", g_frame, id, len, lo, hi, i);
+        memcpy(p + lo, g_mem + a + lo, hi - lo);
+    }
+}
+#define GR_CHECK_BUF(id, o, a, len, lo, hi) gr_check(id, a, len, (uint32_t)(lo), (uint32_t)(hi))
+#endif
 static void send_bytes(uint32_t op, uint32_t id, uint32_t off, uint32_t addr, uint32_t n) {
     while (n) {
         uint32_t k = n < CHUNK ? n : CHUNK;
@@ -185,6 +215,9 @@ static void send_bytes(uint32_t op, uint32_t id, uint32_t off, uint32_t addr, ui
         /* 4 words: the bytes start 8-aligned in the ring (see need_buf) */
         const uint32_t w[] = { id, off, k, 0 };
         cmd(op, w, 4, g_mem + addr, k);
+#ifdef GR_CHECK
+        { uint32_t bl, bf; com_buf_data(id, &bl, &bf); uint8_t *p = chk_of(id, bl); if (p) memcpy(p + off, g_mem + addr, k); gs_sends++; gs_sbytes += k; }
+#endif
         off += k; addr += k; n -= k;
     }
 }
@@ -230,29 +263,84 @@ static void need_surf(uint32_t id) {
     o->dirty = 0;
 }
 
+/* What the game wrote to a buffer is kept piece by piece.  (As one span from the first to the last byte written it soon
+ * covered nearly all of the 1 MB buffers the game keeps its models in, as it writes a few places of each: some 98% of
+ * the vertex data sent in a race, 23 MB a frame, was what the page had already.) */
+#define GRAN_SHIFT 8u
+#define GRAN (1u << GRAN_SHIFT)        /* a multiple of 8: see need_buf */
+static void buf_mark(Obj *o, uint32_t len, uint64_t lo, uint64_t hi) {
+    if (hi > len) hi = len;
+    if (lo >= hi) return;
+    o->ver++;
+    if (!o->map) {
+        o->gran = (len + GRAN - 1u) >> GRAN_SHIFT;
+        o->map = calloc((o->gran + 63u) / 64u, 8);
+        if (!o->map) { o->sent = 0; return; }
+    }
+    for (uint32_t g = (uint32_t)(lo >> GRAN_SHIFT), e = (uint32_t)((hi - 1) >> GRAN_SHIFT); g <= e; ) {
+        if (!(g & 63u) && e - g >= 63u) { o->map[g >> 6] = ~0ull; g += 64; }
+        else { o->map[g >> 6] |= 1ull << (g & 63u); g++; }
+    }
+}
+/* the first written piece from g on, before e (e: none) */
+static uint32_t buf_next(const Obj *o, uint32_t g, uint32_t e) {
+    while (g < e) {
+        uint64_t w = o->map[g >> 6] >> (g & 63u);
+        if (w) { g += (uint32_t)__builtin_ctzll(w); return g < e ? g : e; }
+        g = (g | 63u) + 1u;
+    }
+    return e;
+}
+
 /* A buffer, with what the game wrote of bytes [lo, hi) since they were sent
  * (the bytes a draw reads: a dynamic buffer the game locks whole every frame
- * sends only what is drawn).  The written range is kept as one span, and
- * shrinks when what was sent covers one of its ends. */
+ * sends only what is drawn), in whole pieces. */
 static void need_buf(uint32_t id, uint64_t lo, uint64_t hi) {
     uint32_t len, fmt, a = com_buf_data(id, &len, &fmt);
     Obj *o = obj_get(id, 1);
     if (!o || !len) return;
     if (!o->sent) {
         CMD(GR_BUF, id, o->kind == IF_IB ? 1u : 0u, len, fmt);
-        o->sent = 1; o->lo = 0; o->hi = len;
+        o->sent = 1; buf_mark(o, len, 0, len);
     }
-    if (o->hi > len) o->hi = len;
-    if (hi > o->hi) hi = o->hi;
-    if (lo < o->lo) lo = o->lo;
-    if (o->hi <= o->lo || lo >= hi || !a) return;
+    if (hi > len) hi = len;
+    if (lo >= hi || !a || !o->map) return;
     /* Whole 8-byte words.  The page copies these out of shared memory, and V8 does that a word at a time only when
      * source and destination are equally aligned, else byte by byte: 7-8 ms for a race frame's 18 MB, against 1. */
-    lo &= ~7ull; hi = (hi + 7) & ~7ull; if (hi > len) hi = len;
-    send_bytes(GR_BUF_DATA, id, (uint32_t)lo, a + (uint32_t)lo, (uint32_t)(hi - lo));
-    if (lo <= o->lo && hi >= o->hi) o->lo = o->hi = 0;
-    else if (lo <= o->lo) o->lo = (uint32_t)hi;
-    else if (hi >= o->hi) o->hi = (uint32_t)lo;
+    uint32_t e = (uint32_t)((hi - 1) >> GRAN_SHIFT) + 1u;
+    for (uint32_t g = buf_next(o, (uint32_t)(lo >> GRAN_SHIFT), e); g < e; g = buf_next(o, g, e)) {
+        uint32_t g0 = g;
+        do { o->map[g >> 6] &= ~(1ull << (g & 63u)); g++; } while (g < e && (o->map[g >> 6] >> (g & 63u) & 1));
+        uint32_t from = g0 << GRAN_SHIFT, to = g << GRAN_SHIFT;
+        if (to > len) to = len;
+        send_bytes(GR_BUF_DATA, id, from, a + from, to - from);
+        /* still locked: the game may write more of it */
+        if (o->lhi > from && o->llo < to) o->relock = 1;
+    }
+    GR_CHECK_BUF(id, o, a, len, lo, hi);
+}
+
+/* The lowest and highest index an indexed draw reads.  The vertices the game states with a draw can be the wrong ones (a
+ * few small parts of its cars: 0-35 for indices 269-304), which graphics cards ignore: with those, the vertices really
+ * drawn were neither sent nor copied, and black shards stood out of the cars.  Kept until the buffer is written. */
+static struct { uint32_t ib, ver, i0, n, lo, hi; } g_ir[1u << 13];
+static int idx_range(uint32_t ib, uint32_t i0, uint32_t n, int strip, uint32_t *lo, uint32_t *hi) {
+    uint32_t len, fmt, a = com_buf_data(ib, &len, &fmt);
+    Obj *o = obj_get(ib, 1);
+    if (!o || !a || !n) return 0;
+    uint32_t big = fmt == 102, h = ((ib ^ i0 * 2654435761u) * 2654435761u ^ n * 40503u) >> 19;
+    if (g_ir[h].ib != ib || g_ir[h].ver != o->ver || g_ir[h].i0 != i0 || g_ir[h].n != (n << 1 | (uint32_t)strip)) {
+        uint32_t cap = len >> (big ? 2 : 1), e = i0 + n < cap ? i0 + n : cap, l = 0xFFFFFFFFu, m = 0;
+        if (big) { const uint32_t *p = (const uint32_t *)(g_mem + a); for (uint32_t i = i0; i < e; i++) { if (p[i] < l) l = p[i]; if (p[i] > m) m = p[i]; } }
+        else {
+            const uint16_t *p = (const uint16_t *)(g_mem + a);
+            uint32_t cut = strip ? 0xFFFFu : ~0u;             /* WebGPU ends a strip there */
+            for (uint32_t i = i0; i < e; i++) { uint32_t x = p[i]; if (x == cut) continue; if (x < l) l = x; if (x > m) m = x; }
+        }
+        g_ir[h].ib = ib; g_ir[h].ver = o->ver; g_ir[h].i0 = i0; g_ir[h].n = n << 1 | (uint32_t)strip; g_ir[h].lo = l; g_ir[h].hi = m;
+    }
+    *lo = g_ir[h].lo; *hi = g_ir[h].hi;
+    return *lo <= *hi;
 }
 
 static void need_decl(uint32_t id) {
@@ -426,7 +514,7 @@ enum {
     M_SKIP = 1, M_UNKNOWN, M_RS, M_SS, M_TSS, M_TEX, M_VS, M_PS, M_VSC, M_PSC, M_VSCI, M_PSCI, M_VSCB, M_PSCB,
     M_DECL, M_FVF, M_STREAM, M_FREQ, M_INDICES, M_RT, M_DS, M_VP, M_SCISSOR, M_TRANSFORM, M_CLIP,
     M_CLEAR, M_DRAW, M_DRAWI, M_DRAWUP, M_DRAWIUP, M_STRETCH, M_FILL, M_UPSURF, M_UPTEX, M_PRESENT,
-    M_LOCKRECT, M_LOCK, M_RELEASE
+    M_LOCKRECT, M_LOCK, M_UNLOCK, M_RELEASE
 };
 static const struct { const char *nm; int op; } k_dev[] = {
     { "SetRenderState", M_RS }, { "SetSamplerState", M_SS }, { "SetTextureStageState", M_TSS }, { "SetTexture", M_TEX },
@@ -462,11 +550,17 @@ static int op_of(unsigned iface, unsigned m, const char *nm) {
         for (unsigned i = 0; i < sizeof k_dev / sizeof *k_dev; i++) if (!strcmp(nm, k_dev[i].nm)) op = k_dev[i].op;
     } else if ((iface == IF_TEX || iface == IF_CUBETEX || iface == IF_SURF) && !strcmp(nm, "LockRect")) op = M_LOCKRECT;
     else if ((iface == IF_VB || iface == IF_IB) && !strcmp(nm, "Lock")) op = M_LOCK;
+    else if ((iface == IF_VB || iface == IF_IB) && !strcmp(nm, "Unlock")) op = M_UNLOCK;
     g_opmap[iface][m] = (uint16_t)op;
     return op;
 }
 
 static void report(void) {
+#ifdef GR_CHECK
+    fprintf(stderr, "GRCHECK: per frame: %.1f locks, %.1f KB locked, %.1f whole buffers, %.1f sends, %.1f KB sent, %.1f KB drawn checked; draws with wrong data in all: %llu\n",
+            gs_locks / 600.0, gs_lbytes / 614400.0, gs_whole / 600.0, gs_sends / 600.0, gs_sbytes / 614400.0, gs_chk / 614400.0, (unsigned long long)gs_bad);
+    gs_locks = gs_lbytes = gs_whole = gs_sends = gs_sbytes = gs_chk = 0;
+#endif
     fprintf(stderr, "gpurec: frame %ld: %llu commands, %llu draws, %.1f MB, %u objects, %u shaders translated, %u not\n", g_frame,
             (unsigned long long)g_cmds, (unsigned long long)g_draws, (double)g_bytes / 1048576.0, g_nobj, g_shader_ok, g_shader_fail);
     for (int i = 0; i < 160; i++) if (g_unknown[i]) fprintf(stderr, "gpurec:   left out: %s x%u\n", g_unknown_nm[i], g_unknown[i]);
@@ -534,7 +628,7 @@ void gpu_rec_call(CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r
     case M_RELEASE: {
         Obj *o = r ? NULL : obj_get(A(0), 0);
         if (o && o->sent && g_rec) CMD(GR_FREE, o->id);
-        if (o && !r) { o->sent = 0; o->dirty = 0; o->lo = o->hi = 0; }
+        if (o && !r) { o->sent = 0; o->dirty = 0; o->llo = o->lhi = 0; o->relock = 0; free(o->map); o->map = NULL; }
         break; }
     case M_LOCKRECT: {
         uint32_t self = A(0);
@@ -556,8 +650,18 @@ void gpu_rec_call(CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r
         if (!o) break;
         uint32_t lo = A(1), hi = A(2) ? A(1) + A(2) : len;
         if (lo >= hi) break;
-        if (o->hi <= o->lo) { o->lo = lo; o->hi = hi; }
-        else { if (lo < o->lo) o->lo = lo; if (hi > o->hi) o->hi = hi; }
+        GR_STAT_LOCK(lo, hi, len);
+        buf_mark(o, len, lo, hi);
+        if (!o->lhi) { o->llo = lo; o->lhi = hi; }
+        else { if (lo < o->llo) o->llo = lo; if (hi > o->lhi) o->lhi = hi; }
+        break; }
+    case M_UNLOCK: {
+        uint32_t len, fmt; com_buf_data(A(0), &len, &fmt);
+        Obj *o = obj_get(A(0), 0);
+        if (!o || !o->lhi) break;
+        o->ver++;
+        if (o->relock) buf_mark(o, len, o->llo, o->lhi);
+        o->llo = o->lhi = 0; o->relock = 0;
         break; }
     case M_RS:
         if (A(1) < 256) {
@@ -637,9 +741,12 @@ void gpu_rec_call(CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r
     case M_DRAWI:
         /* (this, type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount) */
         if (g_rec) {
-            int64_t v0 = (int64_t)(int32_t)A(2) + A(3);
-            need_draw(1, v0 < 0 ? 0 : (uint64_t)v0, A(4), A(5), prim_verts(A(1), A(6)));
-            CMD(GR_DRAW_INDEXED, A(1), A(2), A(3), A(4), A(5), A(6)); g_draws++;
+            uint32_t lo = A(3), nv = A(4), l, m;
+            uint64_t ni = prim_verts(A(1), A(6));
+            if (S.ib && ni < 1u << 24 && idx_range(S.ib, A(5), (uint32_t)ni, A(1) == 3 || A(1) == 5, &l, &m)) { lo = l; nv = m - l + 1; }
+            int64_t v0 = (int64_t)(int32_t)A(2) + lo;
+            need_draw(1, v0 < 0 ? 0 : (uint64_t)v0, nv, A(5), ni);
+            CMD(GR_DRAW_INDEXED, A(1), A(2), lo, nv, A(5), A(6)); g_draws++;
         }
         break;
     case M_DRAWUP: {
