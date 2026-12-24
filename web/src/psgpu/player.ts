@@ -28,7 +28,7 @@ interface Tex {
   gpu: GPUTexture; format: GPUTextureFormat; conv: Conv; view: GPUTextureView; dim: number;
 }
 interface Surf { id: number; parent: number; index: number; w: number; h: number; fmt: number; usage: number; own?: GPUTexture; format?: GPUTextureFormat; ms?: GPUTexture }
-interface Buf { id: number; kind: number; len: number; fmt: number; gpu: GPUBuffer; shadow: Uint8Array; used: number; dyn: boolean; copies: { serial: number; lo: number; hi: number; at: number }[] }
+interface Buf { id: number; kind: number; len: number; fmt: number; gpu: GPUBuffer; shadow: Uint8Array; used: number; dyn: boolean; copies: { serial: number; lo: number; hi: number; at: number }[]; ranges: Map<number, [number, number]> }
 interface El { stream: number; offset: number; type: number; usage: number; index: number }
 interface Shader { kind: number; mod: GPUShaderModule | null; ins: number[]; samp: number; vsamp: number; err: string; nk: number }
 interface Target { view: GPUTextureView; tex: GPUTexture; w: number; h: number; format: GPUTextureFormat; key: string; texId: number; ms?: GPUTextureView }
@@ -499,7 +499,7 @@ export class Player {
     this.free(id);
     const size = (len + 3) & ~3;
     const gpu = this.dev.createBuffer({ label: `buf ${id.toString(16)}`, size: Math.max(4, size), usage: (kind ? GPUBufferUsage.INDEX : GPUBufferUsage.VERTEX) | GPUBufferUsage.COPY_DST });
-    this.bufs.set(id, { id, kind, len, fmt, gpu, shadow: new Uint8Array(Math.max(4, size)), used: 0, dyn: false, copies: [] });
+    this.bufs.set(id, { id, kind, len, fmt, gpu, shadow: new Uint8Array(Math.max(4, size)), used: 0, dyn: false, copies: [], ranges: new Map() });
     this.memStats();
   }
 
@@ -508,6 +508,7 @@ export class Player {
     if (!b || off >= b.len) return;
     n = Math.min(n, b.len - off);
     b.shadow.set(this.u8.subarray(src, src + n), off);
+    if (b.ranges.size) b.ranges.clear();
     if (b.copies.length) b.copies = b.copies.filter(c => c.hi <= off || c.lo >= off + n);   // (those the write touched)
     // written again after a draw used it: a dynamic buffer, drawn from copies in the ring from now on (draw)
     if (b.used) b.dyn = true;
@@ -933,8 +934,15 @@ export class Player {
         if (this.bufs.get(this.st[streams[i]].buf)?.dyn) { relV = true; break; }
       }
     }
-    const vfirst = relV ? (indexed ? base + minIdx : start) : 0;
-    const vcount = relV ? (indexed ? numV : nverts) : 0;
+    let vfirst = relV ? (indexed ? base + minIdx : start) : 0;
+    let vcount = relV ? (indexed ? numV : nverts) : 0;
+    // the range the game states can be wrong (a few parts of its cars): graphics cards ignore it, so the indices count too
+    if (relV && indexed && ibuf) {
+      const [lo, hi] = this.idxRange(ibuf, startIndex, prim === 6 ? count + 2 : nverts, strip);
+      if (hi >= lo && (lo < minIdx || hi >= minIdx + numV)) {
+        vfirst = Math.max(0, base + Math.min(lo, minIdx)); vcount = base + Math.max(hi + 1, minIdx + numV) - vfirst;
+      }
+    }
     const relI = !up && !fanIdx && indexed && !!ibuf?.dyn;
     const isz = ifmt === 'uint32' ? 4 : 2;
     let need = (up ? up.n + (up.ib ?? 0) + 64 : 0) + (fanIdx ? fanIdx.byteLength + 8 : 0) + (relI ? nverts * isz + 8 : 0);
@@ -1033,6 +1041,19 @@ export class Player {
     this.ustage.set(n === bytes.length ? bytes : bytes.subarray(0, n), o);
     this.uoff = (o + Math.max(1, n) + 255) & ~255;
     return o;
+  }
+
+  /** the lowest and highest of n indices from the first on, kept until the buffer is written (none: the highest is -1) */
+  private idxRange(b: Buf, first: number, n: number, strip: boolean): [number, number] {
+    const key = (first * 0x200000 + n) * 2 + (strip ? 1 : 0);
+    let r = b.ranges.get(key);
+    if (r) return r;
+    const a = b.fmt === 102 ? new Uint32Array(b.shadow.buffer) : new Uint16Array(b.shadow.buffer);
+    const cut = strip ? (b.fmt === 102 ? 0xFFFFFFFF : 0xFFFF) : -1, end = Math.min(a.length, first + n);
+    let lo = Infinity, hi = -1;
+    for (let i = first; i < end; i++) { const x = a[i]; if (x === cut) continue; if (x < lo) lo = x; if (x > hi) hi = x; }
+    b.ranges.set(key, r = [lo, hi]);
+    return r;
   }
 
   /** where in the vertex ring bytes lo .. hi of a dynamic buffer are: the copy an earlier draw of this submit made,
