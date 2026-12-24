@@ -504,6 +504,39 @@ extern void sw_dev_call(CPU *c, const char *nm);
  * 35-43% of the game threads in a browser profile: the length (the name's taken once per call, the literal's known
  * when compiling) rules nearly every branch out without a call. */
 #define MTH(lit) (nml == sizeof(lit) - 1 && !__builtin_memcmp(nm, lit, sizeof(lit) - 1))
+/* 1 when no COM trace is asked for (PROSTREET_COMTRACE, at the end of com_call) */
+static int com_quiet(void) {
+    static int q = -1;
+    if (q < 0) q = !getenv("PROSTREET_COMTRACE");
+    return q;
+}
+/* 1 for the device methods com_call answers 0 without doing anything, so that only the recorder has to see them */
+static int dev_plain(unsigned m, const char *nm) {
+    static uint8_t kind[160];                      /* 0 not looked at yet, 1 no, 2 yes */
+    static const char *const names[] = {
+        "SetRenderState", "SetSamplerState", "SetTextureStageState", "SetTexture", "SetVertexShader", "SetPixelShader",
+        "SetVertexShaderConstantF", "SetPixelShaderConstantF", "SetVertexShaderConstantI", "SetPixelShaderConstantI",
+        "SetVertexShaderConstantB", "SetPixelShaderConstantB", "SetVertexDeclaration", "SetFVF", "SetStreamSource",
+        "SetStreamSourceFreq", "SetIndices", "SetViewport", "SetScissorRect", "SetTransform", "DrawPrimitive",
+        "DrawIndexedPrimitive", "DrawPrimitiveUP", "DrawIndexedPrimitiveUP",
+    };
+    if (m >= sizeof kind) return 0;
+    if (!kind[m]) {
+        int yes = 0;
+        if (com_quiet() && !sw_enabled() && gpu_rec_enabled())
+            for (unsigned i = 0; i < NEL(names); i++) if (!strcmp(nm, names[i])) yes = 1;
+        kind[m] = yes ? 2 : 1;
+    }
+    return kind[m] == 2;
+}
+/* 1 when the device's Set{Vertex,Pixel}ShaderConstantF do nothing but tell the recorder, so that the effects
+ * (d3dx_effect.c) can tell it themselves: nothing traces or draws in software, and the game has not put functions of
+ * its own in the device's table. */
+int com_constf_direct(void) {
+    uint32_t dev = com_get_device(), base = COM_MAGIC | (uint32_t)IF_DEV << 16;
+    return g_dbg_off && dev && dev_plain(94, "SetVertexShaderConstantF") && dev_plain(109, "SetPixelShaderConstantF")
+        && MR32(MR32(dev) + 4u * 94) == base + 94u && MR32(MR32(dev) + 4u * 109) == base + 109u;
+}
 int com_call(CPU *c, uint32_t magic) {
     POP32(c->eip);
     uint32_t iface = (magic >> 16) & 0xFFFu;
@@ -519,6 +552,23 @@ int com_call(CPU *c, uint32_t magic) {
     int nargs = (int)M->nargs;
     uint32_t r = 0;
     const char *nm = M->name;
+
+    /* What a frame consists of: device calls the recorder alone cares about, and effect calls.  They need nothing of
+     * the chain below. */
+    if (g_dbg_off && m > 2) {
+        if (iface == IF_DEV && dev_plain(m, nm)) {
+            gpu_rec_call(c, iface, m, nm, 0);
+            c->eax = 0;
+            c->esp += 4u * (uint32_t)nargs;
+            return 1;
+        }
+        extern int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret);
+        if (iface == IF_EFFECT && m != 52 && com_quiet() && fx_call(c, COM_A(0), m, &r)) {   /* 52: SetTexture (tex_dump) */
+            c->eax = r;
+            c->esp += 4u * (uint32_t)nargs;
+            return 1;
+        }
+    }
     const size_t nml = __builtin_strlen(nm);
 
     /* IUnknown methods common to all interfaces */
@@ -1238,6 +1288,6 @@ out:;
 
     c->eax = r;
     c->esp += 4u * (uint32_t)nargs;
-    { extern void rt_watch_check(CPU *, const char *, uint32_t); rt_watch_check(c, nm, magic); }
+    RT_WATCH_CHECK(c, nm, magic);
     return 1;
 }

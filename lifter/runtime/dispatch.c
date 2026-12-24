@@ -573,9 +573,11 @@ static void sub_005310e0_impl(CPU *restrict c) {
     c->eax = 0;
 }
 
+static void dbg_init(void);
 void dispatch_init(void) {
     if (g_dtab_ready) return;
     g_dtab_ready = 1;
+    dbg_init();
     uint32_t dup = 0, oob = 0;
     g_diab_count = 0;
     for (uint32_t i = 0; i < g_fn_count; i++) {
@@ -671,6 +673,7 @@ void dispatch_init(void) {
         g_dtab[0x005310e0 - TEXT_BASE] = sub_005310e0_impl;
         fprintf(stderr, "dispatch: PROSTREET_ATTR_GUARD: attribute-tree stand-ins installed\n");
     }
+    g_dtab_ready = 2;                   /* the tables are final: diabolus_lookup may remember its answers */
 
     com_init();
 }
@@ -1354,7 +1357,22 @@ static int override_forced(uint32_t a) {
  * callees were lifted properly: the pool behind sub_004313f0 was never
  * stored and its allocations returned null.)  The table is sorted by
  * dispatch_init(). */
+static guest_fn_t diabolus_find(uint32_t a);
 static guest_fn_t diabolus_lookup(uint32_t a) {
+#ifdef __wasm__
+    /* The answers so far, one 64-bit word each (address and function), so that threads need no lock.  Without this
+     * every call searches the table and the stand-ins. */
+    static uint64_t memo[4096];
+    uint64_t *slot = &memo[(a * 2654435761u) >> 20], m = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    if ((uint32_t)(m >> 32) == a && (uint32_t)m) return (guest_fn_t)(uintptr_t)(uint32_t)m;
+    guest_fn_t f = diabolus_find(a);
+    if (f && g_dtab_ready == 2) __atomic_store_n(slot, (uint64_t)a << 32 | (uint32_t)(uintptr_t)f, __ATOMIC_RELAXED);
+    return f;
+#else
+    return diabolus_find(a);
+#endif
+}
+static guest_fn_t diabolus_find(uint32_t a) {
     guest_fn_t lifted = NULL;
     uint32_t lo = 0, hi = g_diab_count;
     while (lo < hi) {
@@ -1602,9 +1620,47 @@ uint8_t *guest_memchk(uint32_t a, unsigned n, const char *fn) {
 }
 #endif
 
+/* The browser build leaves the log of recent imports off, and the counts below: every thread wrote them at every call,
+ * so the cache lines they are in went back and forth between the cores (the simulation thread polls through imports
+ * while the drawing thread works).  PROSTREET_RTLOG=1 brings the log back. */
+int g_dbg_off;
+static void dbg_init(void) {
+    static const char *const vars[] = { "PROSTREET_WATCH_VAL", "PROSTREET_CANARY", "PROSTREET_ATTR_GUARD", "PROSTREET_RTLOG" };
+#ifdef __wasm__
+    int off = 1;
+#else
+    int off = 0;
+#endif
+    for (unsigned i = 0; i < sizeof vars / sizeof *vars; i++) if (getenv(vars[i])) off = 0;
+    g_dbg_off = off;
+}
+#ifdef __wasm__
+#define COUNT_OK() ((void)0)
+#else
+#define COUNT_OK() (g_stat_indirect_ok++)
+#endif
+
+static void dispatch_other(CPU *c, uint32_t addr);
 void dispatch_indirect(CPU *c, uint32_t addr) {
-    canary_check(c, addr);
-    rt_watch_check(c, "dispatch of", addr);
+    /* what the drawing thread calls most, before everything else: COM methods, imports, SecuROM's section */
+    if (g_dbg_off) {
+        if (addr >= COM_MAGIC) {
+            if (addr < IMP_MAGIC) { com_call(c, addr); return; }
+            uint32_t idx = IMP_INDEX(addr);
+            if (idx < g_imp_count) { if (win32_call(c, idx) < 0) g_guest_exited = 1; return; }
+        } else if (addr >= 0x10ea000u && addr < 0x1aa8000u) {
+            guest_fn_t f = diabolus_lookup(addr);
+            if (f) { f(c); return; }
+        }
+    }
+    dispatch_other(c, addr);
+}
+
+static void dispatch_other(CPU *c, uint32_t addr) {
+    if (!g_dbg_off) {
+        canary_check(c, addr);
+        rt_watch_check(c, "dispatch of", addr);
+    }
     static int s_main_entry_logged = 0;
     if (!s_main_entry_logged && (addr == 0x016beea2u || addr == 0x004afee0u)) {
         s_main_entry_logged = 1;
@@ -1616,7 +1672,7 @@ void dispatch_indirect(CPU *c, uint32_t addr) {
         if (addr >= IMP_MAGIC) {
             uint32_t idx = IMP_INDEX(addr);
             if (idx < g_imp_count) {
-                rtlog(RT_IMPORT, idx, mem_is_committed(c->esp) ? MR32(c->esp) : 0, 0);
+                if (!g_dbg_off) rtlog(RT_IMPORT, idx, mem_is_committed(c->esp) ? MR32(c->esp) : 0, 0);
                 if (win32_call(c, idx) < 0) g_guest_exited = 1;
             } else {
                 /* garbage in the import range: an unbuilt audio module entry
@@ -1642,7 +1698,7 @@ void dispatch_indirect(CPU *c, uint32_t addr) {
     if (off < TEXT_SIZE) {
         guest_fn_t f = g_dtab[off];
         if (f) {
-            g_stat_indirect_ok++;
+            COUNT_OK();
             f(c);
             return;
         }

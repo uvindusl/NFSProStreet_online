@@ -1523,15 +1523,88 @@ static uint32_t call_guest(CPU *c, uint32_t fn, int nargs, const uint32_t *args)
  * 35-43% of the game threads in a browser profile: the length (the name's taken once per call, the literal's known
  * when compiling) rules nearly every branch out without a call. */
 #define IMP(lit) (nl == sizeof(lit) - 1 && !__builtin_memcmp(n, lit, sizeof(lit) - 1))
+
+/* The imports the game calls thousands of times a frame, found by number instead of by the chain below, which the
+ * matrix functions stood near the end of: 10% of the drawing thread in a race went on walking to them.  Each does what
+ * its branch in the chain does. */
+enum { HOT_UNREAD = 0, HOT_NONE, HOT_MULT, HOT_TRANSPOSE, HOT_MUL, HOT_VEC4, HOT_MEMCPY, HOT_MEMMOVE, HOT_MEMSET, HOT_ENTER,
+       HOT_LEAVE, HOT_TLSGET, HOT_TID, HOT_XCHG, HOT_XADD, HOT_CMPXCHG, HOT_INC, HOT_DEC, HOT_QPC, HOT_SQRT, HOT_SIN, HOT_COS };
+static uint8_t g_hot[1024];
+static int hot_kind(uint32_t idx, const char *n) {
+    static const struct { const char *nm; int kind; } k[] = {
+        { "D3DXMatrixMultiplyTranspose", HOT_MULT }, { "D3DXMatrixTranspose", HOT_TRANSPOSE }, { "D3DXMatrixMultiply", HOT_MUL },
+        { "D3DXVec4Transform", HOT_VEC4 }, { "memcpy", HOT_MEMCPY }, { "memmove", HOT_MEMMOVE }, { "memset", HOT_MEMSET },
+        { "EnterCriticalSection", HOT_ENTER }, { "LeaveCriticalSection", HOT_LEAVE }, { "TlsGetValue", HOT_TLSGET },
+        { "GetCurrentThreadId", HOT_TID }, { "InterlockedExchange", HOT_XCHG }, { "InterlockedExchangeAdd", HOT_XADD },
+        { "InterlockedCompareExchange", HOT_CMPXCHG }, { "InterlockedIncrement", HOT_INC }, { "InterlockedDecrement", HOT_DEC },
+        { "QueryPerformanceCounter", HOT_QPC }, { "_CIsqrt", HOT_SQRT }, { "_CIsin", HOT_SIN }, { "_CIcos", HOT_COS },
+    };
+    if (idx >= sizeof g_hot) return HOT_NONE;
+    int h = HOT_NONE;
+    if (!g_trace) for (unsigned i = 0; i < sizeof k / sizeof *k; i++) if (!strcmp(n, k[i].nm)) h = k[i].kind;
+    g_hot[idx] = (uint8_t)h;
+    return h;
+}
+#define GF(a) ((void *)(uintptr_t)(g_mem + (a)))
+/* 1 if it was one of them, with *ret set */
+static inline int win32_hot(CPU *c, int kind, uint32_t *ret) {
+    uint32_t r = 0;
+    pthread_mutex_t *m;
+    switch (kind) {
+    case HOT_MULT: r = A(0); D3DXMatrixMultiplyTranspose(GF(r), GF(A(1)), GF(A(2))); break;
+    case HOT_TRANSPOSE: r = A(0); D3DXMatrixTranspose(GF(r), GF(A(1))); break;
+    case HOT_MUL: r = A(0); D3DXMatrixMultiply(GF(r), GF(A(1)), GF(A(2))); break;
+    case HOT_VEC4: r = A(0); D3DXVec4Transform(GF(r), GF(A(1)), GF(A(2))); break;
+    case HOT_MEMCPY: r = A(0); memcpy(g_mem + r, g_mem + A(1), A(2)); break;
+    case HOT_MEMMOVE: r = A(0); memmove(g_mem + r, g_mem + A(1), A(2)); break;
+    case HOT_MEMSET: r = A(0); memset(g_mem + r, (int)A(1), A(2)); break;
+    case HOT_ENTER: m = A(0) ? cs_get(A(0)) : NULL; if (m) pthread_mutex_lock(m); break;
+    case HOT_LEAVE: m = A(0) ? cs_get(A(0)) : NULL; if (m) pthread_mutex_unlock(m); break;
+    case HOT_TLSGET: { uint32_t s = tls_slot(c, A(0)); r = s ? MR32(s) : 0; break; }
+    case HOT_TID: r = (uint32_t)(uintptr_t)pthread_self(); break;
+    case HOT_XCHG: r = __atomic_exchange_n((uint32_t *)(g_mem + A(0)), A(1), __ATOMIC_SEQ_CST); break;
+    case HOT_XADD: r = __atomic_fetch_add((uint32_t *)(g_mem + A(0)), A(1), __ATOMIC_SEQ_CST); break;
+    case HOT_CMPXCHG:
+        r = A(2);
+        __atomic_compare_exchange_n((uint32_t *)(g_mem + A(0)), &r, A(1), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        break;
+    case HOT_INC: r = __atomic_add_fetch((uint32_t *)(g_mem + A(0)), 1u, __ATOMIC_SEQ_CST); break;
+    case HOT_DEC: r = __atomic_sub_fetch((uint32_t *)(g_mem + A(0)), 1u, __ATOMIC_SEQ_CST); break;
+    case HOT_QPC: {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t v = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100ull;
+        if (A(0)) { MR32(A(0)) = (uint32_t)v; MR32(A(0) + 4) = (uint32_t)(v >> 32); }
+        r = 1;
+        break; }
+    case HOT_SQRT: ST(0) = sqrt(ST(0)); break;
+    case HOT_SIN: ST(0) = sin(ST(0)); break;
+    case HOT_COS: ST(0) = cos(ST(0)); break;
+    default: return 0;
+    }
+    *ret = r;
+    return 1;
+}
+
 int win32_call(CPU *c, uint32_t idx) {
     if (idx >= g_imp_count) return 0;
     const ImpEnt *e = &g_imp[idx];
     const char *n = e->name;
-    const size_t nl = __builtin_strlen(n);
 
     POP32(c->eip);                 /* the caller's return address */
     const uint32_t ret_eip = c->eip;
     g_calls[idx]++;
+    if (g_dbg_off) {
+        int kind = idx < sizeof g_hot ? g_hot[idx] : HOT_NONE;
+        uint32_t hr;
+        if (kind == HOT_UNREAD) kind = hot_kind(idx, n);
+        if (kind != HOT_NONE && win32_hot(c, kind, &hr)) {
+            c->eax = hr;
+            c->esp += 4u * (uint32_t)e->nargs;
+            return 1;
+        }
+    }
+    const size_t nl = __builtin_strlen(n);
     if (g_trace && g_trace_n < 20000) {
         fprintf(stderr, "  [%5u] %-14s %-40s ret=%08x a0=%08x a1=%08x\n",
                 ++g_trace_n, e->dll, n, c->eip,
@@ -3072,7 +3145,7 @@ int win32_call(CPU *c, uint32_t idx) {
      * continuation only when eip is RET, so it skipped it and leaked the
      * frame (a /GS failure in sub_004556e0 while a race loaded). */
     if (c->eip == SENTINEL) c->eip = ret_eip;
-    { extern void rt_watch_check(CPU *, const char *, uint32_t); rt_watch_check(c, n, c->eip); }
+    RT_WATCH_CHECK(c, n, c->eip);
     c->eax = r;
     c->esp += 4u * (uint32_t)e->nargs;
     return 1;

@@ -116,4 +116,6 @@ _Static_assert(sizeof(GrCtl) == 64, "GrCtl");
 struct CPU;
 void gpu_rec_call(struct CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r);
 int gpu_rec_enabled(void);
+/* SetVertexShaderConstantF (is_ps 0) or SetPixelShaderConstantF, from the runtime itself (d3dx_effect.c) */
+void gpu_rec_constf(int is_ps, uint32_t first, uint32_t n, const float *v);
 #endif

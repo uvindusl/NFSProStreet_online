@@ -123,9 +123,13 @@ static void cmd(uint32_t op, const uint32_t *w, uint32_t nw, const void *bytes, 
     uint32_t len = (4u * nw + nb + 7u) & ~7u;
     uint8_t *p = cmd_begin(op, len);
     if (!p) return;
-    memcpy(p, w, 4u * nw);
-    if (nb) memcpy(p + 4u * nw, bytes, nb);
-    memset(p + 4u * nw + nb, 0, len - 4u * nw - nb);
+    /* Word by word while it is short, as nearly all are: a memcpy or memset whose length is not known when compiling is
+     * a call out of the wasm, for a dozen bytes. */
+    for (uint32_t i = 0; i < nw; i++) memcpy(p + 4u * i, w + i, 4);
+    uint8_t *q = p + 4u * nw;
+    if (nb <= 256u && !(nb & 3u)) for (uint32_t i = 0; i < nb; i += 4) memcpy(q + i, (const uint8_t *)bytes + i, 4);
+    else memcpy(q, bytes, nb);
+    for (uint32_t i = 4u * nw + nb; i < len; i++) p[i] = 0;
     cmd_end(len);
 }
 #define CMD(op, ...) do { const uint32_t w_[] = { __VA_ARGS__ }; cmd((op), w_, sizeof w_ / 4u, NULL, 0); } while (0)
@@ -301,12 +305,43 @@ static struct {
     float clip[6][4]; uint8_t clip_set[6];
 } S;
 
+static void begin_if_due(void);
 static int samp_index(uint32_t s) { return s >= 257 ? (s - 257 < 4 ? 16 + (int)(s - 257) : -1) : s < 16 ? (int)s : -1; }
 
+/* While a recording runs the page has what S has, so what does not change S need not be sent: the game sets most of its
+ * constants again for every draw, unchanged.  Of a range, only the part from the first to the last changed register is
+ * sent. */
+static inline int same_reg(const uint8_t *a, const uint8_t *b, uint32_t esz) {
+    for (uint32_t i = 0; i < esz; i += 4) {
+        uint32_t x, y;
+        memcpy(&x, a + i, 4); memcpy(&y, b + i, 4);
+        if (x != y) return 0;
+    }
+    return 1;
+}
+static void consts_put(uint32_t op, uint32_t first, uint32_t n, uint32_t esz, void *bank, const uint8_t *src) {
+    uint8_t *dst = (uint8_t *)bank + (size_t)first * esz;
+    uint32_t a = 0;
+    while (a < n && same_reg(dst + a * esz, src + a * esz, esz)) a++;
+    if (a == n) return;
+    while (same_reg(dst + (n - 1) * esz, src + (n - 1) * esz, esz)) n--;
+    dst += a * esz; src += a * esz; n -= a; first += a;
+    for (uint32_t i = 0; i < n * esz; i += 4) memcpy(dst + i, src + i, 4);
+    if (g_rec) { const uint32_t w[] = { first, n }; cmd(op, w, 2, src, n * esz); }
+}
 static void consts(uint32_t op, uint32_t first, uint32_t n, uint32_t esz, uint32_t max, void *dst, uint32_t src) {
     if (first >= max || n > max - first || !n || !mem_range_committed(src, (uint64_t)n * esz)) return;
-    memcpy((uint8_t *)dst + (size_t)first * esz, g_mem + src, (size_t)n * esz);
-    if (g_rec) { const uint32_t w[] = { first, n }; cmd(op, w, 2, g_mem + src, n * esz); }
+    consts_put(op, first, n, esz, dst, g_mem + src);
+}
+
+/* Set{Vertex,Pixel}ShaderConstantF from the runtime itself (d3dx_effect.c), without a call through the guest */
+void gpu_rec_constf(int is_ps, uint32_t first, uint32_t n, const float *v) {
+    uint32_t max = is_ps ? 224 : 256;
+    if (first >= max || n > max - first || !n) return;
+    pthread_mutex_lock(&g_lock);
+    begin_if_due();
+    consts_put(is_ps ? GR_PSC : GR_VSC, first, n, 16, is_ps ? S.psc : S.vsc, (const uint8_t *)v);
+    pthread_mutex_unlock(&g_lock);
 }
 
 /* every state the game set, as commands (the start of a recording) */
@@ -443,6 +478,11 @@ static void start(void) {
     snapshot();
 }
 
+static void begin_if_due(void) {
+    if (!g_rec && (g_ctl ? __atomic_load_n(&g_ctl->attached, __ATOMIC_SEQ_CST) && g_frame >= 1 : g_file && g_frame + 1 >= g_from))
+        start();
+}
+
 static void stop(void) {
     g_rec = 0;
     report();
@@ -484,8 +524,9 @@ void gpu_rec_call(CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r
     int op = op_of(iface, m, nm);
     if (op == M_SKIP) return;
     pthread_mutex_lock(&g_lock);
-    if (!g_rec && (g_ctl ? __atomic_load_n(&g_ctl->attached, __ATOMIC_SEQ_CST) && g_frame >= 1 : g_file && g_frame + 1 >= g_from))
-        start();
+    begin_if_due();
+    /* A state set to what it is already is left out (see consts_put).  Not so render targets, whose setting also sets the
+     * viewport, nor what S does not keep. */
     switch (op) {
     case M_UNKNOWN:
         if (!g_unknown[m]++) g_unknown_nm[m] = nm;
@@ -519,12 +560,18 @@ void gpu_rec_call(CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r
         else { if (lo < o->lo) o->lo = lo; if (hi > o->hi) o->hi = hi; }
         break; }
     case M_RS:
-        if (A(1) < 256) { S.rs[A(1)] = A(2); S.rs_set[A(1)] = 1; }
+        if (A(1) < 256) {
+            if (S.rs_set[A(1)] && S.rs[A(1)] == A(2)) break;
+            S.rs[A(1)] = A(2); S.rs_set[A(1)] = 1;
+        }
         if (g_rec) CMD(GR_RS, A(1), A(2));
         break;
     case M_SS: {
         int s = samp_index(A(1));
-        if (s >= 0 && A(2) < 14) { S.ss[s][A(2)] = A(3); S.ss_set[s] |= 1u << A(2); }
+        if (s >= 0 && A(2) < 14) {
+            if ((S.ss_set[s] >> A(2) & 1) && S.ss[s][A(2)] == A(3)) break;
+            S.ss[s][A(2)] = A(3); S.ss_set[s] |= 1u << A(2);
+        }
         if (g_rec && s >= 0) CMD(GR_SS, (uint32_t)s, A(2), A(3));
         break; }
     case M_TSS:
@@ -533,23 +580,23 @@ void gpu_rec_call(CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r
         break;
     case M_TEX: {
         int s = samp_index(A(1));
-        if (s >= 0) { S.tex[s] = A(2); if (g_rec) CMD(GR_TEXTURE, (uint32_t)s, A(2)); }
+        if (s >= 0 && S.tex[s] != A(2)) { S.tex[s] = A(2); if (g_rec) CMD(GR_TEXTURE, (uint32_t)s, A(2)); }
         break; }
-    case M_VS: S.vs = A(1); if (g_rec) CMD(GR_VS, A(1)); break;
-    case M_PS: S.ps = A(1); if (g_rec) CMD(GR_PS, A(1)); break;
+    case M_VS: if (S.vs != A(1)) { S.vs = A(1); if (g_rec) CMD(GR_VS, A(1)); } break;
+    case M_PS: if (S.ps != A(1)) { S.ps = A(1); if (g_rec) CMD(GR_PS, A(1)); } break;
     case M_VSC: consts(GR_VSC, A(1), A(3), 16, 256, S.vsc, A(2)); break;
     case M_PSC: consts(GR_PSC, A(1), A(3), 16, 224, S.psc, A(2)); break;
     case M_VSCI: consts(GR_VSCI, A(1), A(3), 16, 16, S.vsci, A(2)); break;
     case M_PSCI: consts(GR_PSCI, A(1), A(3), 16, 16, S.psci, A(2)); break;
     case M_VSCB: consts(GR_VSCB, A(1), A(3), 4, 16, S.vscb, A(2)); break;
     case M_PSCB: consts(GR_PSCB, A(1), A(3), 4, 16, S.pscb, A(2)); break;
-    case M_DECL: S.decl = A(1); if (g_rec) CMD(GR_DECL_SET, A(1)); break;
-    case M_FVF: S.fvf = A(1); if (g_rec) CMD(GR_FVF, A(1)); break;
+    case M_DECL: if (S.decl != A(1)) { S.decl = A(1); if (g_rec) CMD(GR_DECL_SET, A(1)); } break;
+    case M_FVF: if (S.fvf != A(1)) { S.fvf = A(1); if (g_rec) CMD(GR_FVF, A(1)); } break;
     case M_STREAM:
-        if (A(1) < 16) { S.st[A(1)].buf = A(2); S.st[A(1)].off = A(3); S.st[A(1)].stride = A(4); if (g_rec) CMD(GR_STREAM, A(1), A(2), A(3), A(4)); }
+        if (A(1) < 16 && (S.st[A(1)].buf != A(2) || S.st[A(1)].off != A(3) || S.st[A(1)].stride != A(4))) { S.st[A(1)].buf = A(2); S.st[A(1)].off = A(3); S.st[A(1)].stride = A(4); if (g_rec) CMD(GR_STREAM, A(1), A(2), A(3), A(4)); }
         break;
     case M_FREQ: if (A(1) < 16) { S.st[A(1)].freq = A(2); if (g_rec) CMD(GR_STREAM_FREQ, A(1), A(2)); } break;
-    case M_INDICES: S.ib = A(1); if (g_rec) CMD(GR_INDICES, A(1)); break;
+    case M_INDICES: if (S.ib != A(1)) { S.ib = A(1); if (g_rec) CMD(GR_INDICES, A(1)); } break;
     case M_RT:
         if (A(1) < 4) {
             S.rt[A(1)] = A(2);

@@ -20,6 +20,7 @@
  * D3DX allows too. */
 #include "rt.h"
 #include "cpu.h"
+#include "gpu_rec.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -629,8 +630,10 @@ static int state_value(Fx *fx, const FxState *st, uint32_t *v) {
 
 /* Send the shader's named constants (from the effect's parameters), and its
  * samplers' textures and states. */
-/* A parameter's value as k->count float4 registers (out has room for them). */
-static void param_regs(const FxConst *k, const FxParam *p, float *out) {
+/* A parameter's value as k->count float4 registers (out has room for them).  Compiled twice, floats (nearly all) then
+ * needing no look at the type for each number. */
+static inline __attribute__((always_inline)) void param_regs_as(const FxConst *k, const FxParam *p, float *out, int isf) {
+    #define VAL(v) (isf ? ((union { uint32_t u; float f; }){ .u = (v) }).f : as_float(p, (v)))
     memset(out, 0, (size_t)k->count * 16);
     uint32_t per = p->rows * p->cols, ne = p->elements ? p->elements : 1, reg = 0;
     for (uint32_t e = 0; e < ne && reg < k->count; e++) {
@@ -638,16 +641,31 @@ static void param_regs(const FxConst *k, const FxParam *p, float *out) {
         if (p->cls == 2 && k->cls == 3) {             /* matrix, one register per column */
             for (uint32_t col = 0; col < p->cols && col < (k->cols ? k->cols : 4u) && reg < k->count; col++, reg++)
                 for (uint32_t row = 0; row < p->rows && row < 4; row++)
-                    out[reg * 4 + row] = as_float(p, v[row * p->cols + col]);
+                    out[reg * 4 + row] = VAL(v[row * p->cols + col]);
         } else if (p->cls == 2) {                     /* matrix, one register per row */
             for (uint32_t row = 0; row < p->rows && row < (k->rows ? k->rows : 4u) && reg < k->count; row++, reg++)
                 for (uint32_t col = 0; col < p->cols && col < 4; col++)
-                    out[reg * 4 + col] = as_float(p, v[row * p->cols + col]);
+                    out[reg * 4 + col] = VAL(v[row * p->cols + col]);
         } else {
-            for (uint32_t q = 0; q < per && q < 4; q++) out[reg * 4 + q] = as_float(p, v[q]);
+            for (uint32_t q = 0; q < per && q < 4; q++) out[reg * 4 + q] = VAL(v[q]);
             reg++;
         }
     }
+    #undef VAL
+}
+static void param_regs(const FxConst *k, const FxParam *p, float *out) {
+    if (p->type == 3) param_regs_as(k, p, out, 1); else param_regs_as(k, p, out, 0);
+}
+
+/* Shader constants went to the device through the game's state manager, once for every constant of every draw.  Its two
+ * methods for them (0x7063e0, 0x706460) only pass the call on to the game's device, so when it is that manager (or
+ * none) and the device has nothing to do but tell the recorder, the recorder is told here. */
+extern int com_constf_direct(void);
+static int constf_direct(const Fx *fx) {
+    if (!com_constf_direct()) return 0;
+    if (!fx->manager || !mem_is_committed(fx->manager) || !mem_is_committed(MR32(fx->manager))) return 1;
+    uint32_t vt = MR32(fx->manager);
+    return MR32(vt + 4u * 14) == 0x007063e0u && MR32(vt + 4u * 18) == 0x00706460u && MR32(0x00bfc10cu) == com_get_device();
 }
 
 /* ---- preshader VM ----------------------------------------------------------
@@ -767,7 +785,7 @@ static int pres_run(FxPres *pr, PresRegs *r) {
 
 /* Run a shader's preshader on the current parameter values and upload every
  * float constant register it wrote. */
-static void upload_pres(CPU *c, Fx *fx, FxShader *sh) {
+static void upload_pres(CPU *c, Fx *fx, FxShader *sh, int direct) {
     FxPres *pr = sh->pres;
     if (!pr) return;
     PresRegs *r = calloc(1, sizeof *r);
@@ -783,6 +801,7 @@ static void upload_pres(CPU *c, Fx *fx, FxShader *sh) {
             if (!r->written[reg]) { reg++; continue; }
             uint32_t end = reg;
             while (end < 256 && r->written[end]) end++;
+            if (direct) { gpu_rec_constf(sh->is_ps, reg, end - reg, r->out + reg * 4); reg = end; continue; }
             memcpy(g_mem + fx->scratch, r->out + reg * 4, (end - reg) * 16);
             uint32_t a[3] = { reg, fx->scratch, end - reg };
             sm(c, fx, sh->is_ps ? SM_PSF : SM_VSF, 3, a);
@@ -811,11 +830,19 @@ static void uv_scale_standin(const FxConst *k, float *regs) {
 
 static void upload(CPU *c, Fx *fx, FxShader *sh) {
     if (!sh) return;
+    const int direct = constf_direct(fx);
     for (int i = 0; i < sh->nconst; i++) {
         FxConst *k = &sh->consts[i];
         if (k->param < 0) continue;
         FxParam *p = &fx->params[k->param];
         if (k->regset == 2 && p->val && k->count && k->count <= 256) {
+            if (direct) {
+                float regs[256 * 4];
+                param_regs(k, p, regs);
+                uv_scale_standin(k, regs);
+                gpu_rec_constf(sh->is_ps, k->reg, k->count, regs);
+                continue;
+            }
             param_regs(k, p, (float *)(g_mem + fx->scratch));
             uv_scale_standin(k, (float *)(g_mem + fx->scratch));
             uint32_t a[3] = { k->reg, fx->scratch, k->count };
@@ -836,7 +863,7 @@ static void upload(CPU *c, Fx *fx, FxShader *sh) {
             }
         }
     }
-    upload_pres(c, fx, sh);
+    upload_pres(c, fx, sh, direct);
 }
 
 static void apply_pass(CPU *c, Fx *fx, FxPass *ps, int states) {
@@ -993,6 +1020,10 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
                  * SetMatrix does: the game sets all its matrices this way.  Values
                  * are kept row-major here, so store the transpose. */
                 uint32_t dim = p->cols, per = dim * dim;
+                if (dim == 4 && !(off & 63) && !(bytes & 63)) {          /* whole 4x4 matrices: nearly every call */
+                    for (uint32_t i = 0; i < bytes; i += 64) for (uint32_t w = 0; w < 16; w++)
+                        dst[(off + i) / 4 + (w & 3) * 4 + (w >> 2)] = MR32(A(2) + i + 4 * w);
+                } else
                 for (uint32_t i = 0; i + 4 <= bytes; i += 4) {
                     uint32_t j = (off + i) / 4, e = j / per, w = j % per;
                     dst[e * per + (w % dim) * dim + w / dim] = MR32(A(2) + i);
