@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
+#include <string.h>
 #include "cpu.h"
 #include "rt.h"
 
@@ -16,6 +17,9 @@
 #define HOOK_RETURN_SITE(va) (va##u)
 #endif
 
+uint32_t com_backbuffer(void);                 /* com.c */
+int com_surf_desc(uint32_t s, uint32_t d[6]);
+
 static int fixes_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("PROSTREET_GAMEFIXES"); on = !(e && *e == '0'); }
@@ -24,6 +28,26 @@ static int fixes_on(void) {
 
 int gamefix_hook(CPU *c, uint32_t ip) {
     switch (ip) {
+    /* The display settings are copied from the template at 0x00990598 (width
+     * +0x6c, height +0x70), which asks for 800x600: the game then started
+     * there whatever the registry's g_Width and g_Height said.  Put the size
+     * the page asked for (NFSU2_WIDTH/HEIGHT) into the template first. */
+    case HOOK_SITE(0x00708442): {
+        const char *w = getenv("NFSU2_WIDTH"), *h = getenv("NFSU2_HEIGHT");
+        if (fixes_on() && w && h && atoi(w) >= 640 && atoi(h) >= 480) {
+            MR32(0x00990598u + 0x6c) = (uint32_t)atoi(w);
+            MR32(0x00990598u + 0x70) = (uint32_t)atoi(h);
+        }
+        return 1;
+    }
+    /* Patch 1.1 caps races at 30 fps: the main loop's limiter (sub_004b41f0)
+     * busy-waits until 33.3 ms (the float at 0x009faaf0, used by nothing
+     * else) have passed since the last frame.  ThirteenAG's NFS ProStreet
+     * FusionFix removes the wait; here it is shortened to 60 fps, the rate of
+     * the game's own simulation steps (1/60 s), so those need no change. */
+    case HOOK_SITE(0x004b42a0):
+        if (fixes_on()) { float ms = 1000.0f / 60.0f; uint32_t bits; memcpy(&bits, &ms, 4); MR32(0x009faaf0u) = bits; }
+        return 1;
     /* TrackStreamer::HandleLoading (sub_00748820): for one section (2500) it
      * sets the local flag [esp+0x13] and then allocates the section from the
      * main pool (0x748a10, sub_00435e90), which runs out: the game reports a
@@ -116,6 +140,18 @@ int gamefix_hook(CPU *c, uint32_t ip) {
  * address and set eax). */
 int gamefix_hook_ret(CPU *c, uint32_t ip) {
     switch (ip) {
+    /* The screen's aspect ratio (sub_004bcae0, returned on the FPU stack).
+     * Here it took the branch that returns the float at 0x00ac73b8, which is
+     * 0: the game treated every screen as 4:3, so a 16:9 picture was the 4:3
+     * one stretched, 3D view, HUD and menus alike.  Answer with the back
+     * buffer's own shape. */
+    case HOOK_RETURN_SITE(0x004bcae0): {
+        uint32_t d[6], bb = com_backbuffer();
+        if (!fixes_on() || !bb || !com_surf_desc(bb, d) || !d[3]) return 0;
+        FPUSH((double)d[2] / (double)d[3]);
+        POP32(c->eip);
+        return 1;
+    }
     /* EA's audio engine runs each voice's module chain here (sub_008b2cb0,
      * thiscall, 3 stack arguments; returns 1 to go on with the voice's second
      * stage, sub_008b5cf0).  The real code runs by default;
