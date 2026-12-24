@@ -728,6 +728,7 @@ static struct { const char *name; uint32_t def; } const k_reg_defaults[] = {
     { "g_WorldLodLevel", 2 },
     { "g_WorldFXLevel", 3 },
     { "g_TextureFiltering", 2 },
+    { "g_FSAALevel", 2 },
     { "g_ShaderDetailLevel", 3 },
     { "g_ShadowEnable", 1 },
     { "g_SmokeEnable", 1 },
@@ -847,6 +848,7 @@ static void reg_set(const char *name, uint32_t v) {
 static const struct { const char *name; uint32_t off, def; int capped; } k_gfx[] = {
     { "g_CarDamageDetail",   0x60, 2, 1 },   /* Off, Low, High */
     { "g_TextureFiltering",  0x50, 2, 1 },   /* Bilinear, Trilinear, Anisotropic */
+    { "g_FSAALevel",         0x48, 2, 1 },   /* Anti Aliasing: Off, 2X, 4X (the page draws both with 4 samples) */
     { "g_WorldLodLevel",     0x2c, 2, 0 },   /* High world detail: keeps sky dome rendering */
     { "g_WorldFXLevel",      0x34, 3, 0 },   /* High world FX: required for sky dome/clouds (motion blur is disabled in d3dx_effect.c) */
     { "g_CarEffects",        0x38, 1, 0 },   /* Medium car effects: avoids 6-face cubemap re-render every frame */
@@ -858,6 +860,13 @@ static const struct { const char *name; uint32_t off, def; int capped; } k_gfx[]
     { "ps_gfx_54",           0x54, 1, 0 },
     { "ps_gfx_5c",           0x5c, 2, 0 },
 };
+/* The anti-aliasing level the player chose (0 Off, 1 2X, 2 4X): the device is made before the settings are
+ * applied, so CreateDevice asks here. */
+uint32_t gfx_fsaa_level(void) {
+    const char *e = getenv("PROSTREET_GFX_PREFS");
+    uint32_t v;
+    return (e && *e == '0') || !reg_get("g_FSAALevel", &v) || v > 2u ? 0 : v;
+}
 void gfx_prefs_tick(long frame) {
     static int state = -1;              /* -1 not read, 0 off, 1 waiting, 2 applied */
     static uint32_t last[sizeof k_gfx / sizeof k_gfx[0]];
@@ -878,8 +887,8 @@ void gfx_prefs_tick(long frame) {
             if (v > 16u) v = k_gfx[i].def;
             MR32(set + k_gfx[i].off) = last[i] = v;
         }
-        fprintf(stderr, "gfx: options applied (car damage %u, texture filtering %u, world detail %u, world fx %u, car effects %u)\n",
-                last[0], last[1], last[2], last[3], last[4]);
+        fprintf(stderr, "gfx: options applied (car damage %u, texture filtering %u, anti-aliasing %u, world detail %u, world fx %u, car effects %u)\n",
+                last[0], last[1], last[2], last[3], last[4], last[5]);
         state = 2;
         return;
     }

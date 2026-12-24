@@ -373,7 +373,7 @@ uint32_t com_buf_data(uint32_t buf, uint32_t *len, uint32_t *fmt) {
 }
 
 /* The device's own surfaces and current targets. */
-static uint32_t g_bb_w = 1280, g_bb_h = 720, g_backbuf, g_depth, g_cur_rt, g_cur_ds;
+static uint32_t g_bb_w = 1280, g_bb_h = 720, g_backbuf, g_depth, g_cur_rt, g_cur_ds, g_bb_ms;
 static uint32_t dev_backbuffer(void) {
     if (!g_backbuf) {
         const char *ew = getenv("NFSU2_WIDTH"), *eh = getenv("NFSU2_HEIGHT");
@@ -382,7 +382,7 @@ static uint32_t dev_backbuffer(void) {
             if (w >= 640 && w <= 8192 && h >= 480 && h <= 8192) { g_bb_w = w; g_bb_h = h; }
         }
         g_backbuf = surf_new(g_bb_w, g_bb_h, 22, 0, 0); g_depth = surf_new(g_bb_w, g_bb_h, 75, 0, 0);
-        if (g_backbuf) MR32(g_backbuf + R_USAGE) = 4;
+        if (g_backbuf) MR32(g_backbuf + R_USAGE) = 4u | g_bb_ms;
         if (g_depth) MR32(g_depth + R_USAGE) = 2;
     }
     return g_backbuf;
@@ -596,8 +596,11 @@ int com_call(CPU *c, uint32_t magic) {
                    MTH("CheckDepthStencilMatch") || MTH("CheckDeviceFormatConversion")) {
             r = 0;
         } else if (MTH("CheckDeviceMultiSampleType")) {
+            /* The game asks for D3DMULTISAMPLE_NONMASKABLE's quality levels (sub_006f9ef0) and offers that many
+             * settings, Off among them: with 1 it offered only Off.  Three: Off, 2X and 4X in its menu; the page
+             * draws both of the latter with 4 samples, the only number WebGPU has besides 1. */
             uint32_t q = COM_A(6);
-            if (q && mem_is_committed(q)) MR32(q) = 1;
+            if (q && mem_is_committed(q)) MR32(q) = COM_A(5) == 1 ? 3 : 1;
             r = 0;
         } else if (MTH("CreateDevice")) {
             if (!g_dev) g_dev = com_new(IF_DEV, 256);
@@ -605,6 +608,19 @@ int com_call(CPU *c, uint32_t magic) {
             /* D3DPRESENT_PARAMETERS: BackBufferWidth, BackBufferHeight first */
             if (COM_A(5) && mem_is_committed(COM_A(5) + 4) && MR32(COM_A(5)) && MR32(COM_A(5)) <= 8192 &&
                 MR32(COM_A(5) + 4) && MR32(COM_A(5) + 4) <= 8192) { g_bb_w = MR32(COM_A(5)); g_bb_h = MR32(COM_A(5) + 4); }
+            /* the game reads the saved anti-aliasing level too late to ask for it here (and only asks again when it
+             * resets the device), so fill it in: MultiSampleType NONMASKABLE, and the level as its quality */
+            if (COM_A(5) && mem_is_committed(COM_A(5) + 20)) {
+                extern uint32_t gfx_fsaa_level(void);
+                uint32_t level = gfx_fsaa_level();
+                if (level && !MR32(COM_A(5) + 16)) { MR32(COM_A(5) + 16) = 1; MR32(COM_A(5) + 20) = level; }
+                g_bb_ms = MR32(COM_A(5) + 16) ? 8u : 0;
+                /* its own render targets are made from the settings' copy of the level (+0x48), before the saved
+                 * options are applied: give it that too */
+                uint32_t set = mem_is_committed(0x00ac6f14u) ? MR32(0x00ac6f14u) : 0;
+                if (level && set && mem_is_committed(set + 0x48u)) MR32(set + 0x48u) = level;
+            }
+            fprintf(stderr, "com: CreateDevice anti-aliasing %s\n", g_bb_ms ? "on" : "off");
             fprintf(stderr, "com: CreateDevice pp=0x%08x [pp]=0x%08x bb=%ux%u (0xac6ed4=0x%08x)\n",
                     pp, (pp && mem_is_committed(pp)) ? MR32(pp) : 0, g_bb_w, g_bb_h, MR32(0xac6ed4));
             if (pp && mem_is_committed(pp)) MR32(pp) = g_dev;
@@ -667,7 +683,8 @@ int com_call(CPU *c, uint32_t magic) {
         } else if (MTH("CreateRenderTarget") || MTH("CreateDepthStencilSurface")) {
             /* (this, Width, Height, Format, MultiSample, Quality, Lockable|Discard, ppSurface, pSharedHandle) */
             uint32_t pp = COM_A(7);
-            if (pp && mem_is_committed(pp) && (MR32(pp) = surf_new(COM_A(1), COM_A(2), COM_A(3), 0, 0))) MR32(MR32(pp) + R_USAGE) = nm[6] == 'R' ? 1u : 2u;
+            if (pp && mem_is_committed(pp) && (MR32(pp) = surf_new(COM_A(1), COM_A(2), COM_A(3), 0, 0))) MR32(MR32(pp) + R_USAGE) = (nm[6] == 'R' ? 1u : 2u) | (COM_A(4) ? 8u : 0);   /* 8: multisampled */
+            if (COM_A(4)) fprintf(stderr, "com: multisampled %ux%u %s\n", COM_A(1), COM_A(2), nm[6] == 'R' ? "render target" : "depth");
             r = 0;
         } else if (MTH("CreateStateBlock")) {
             uint32_t pp = COM_A(2);
@@ -775,6 +792,16 @@ int com_call(CPU *c, uint32_t magic) {
             uint32_t pp = COM_A(1);
             if (pp && mem_is_committed(pp + 4)) {
                 uint32_t nw = MR32(pp), nh = MR32(pp + 4);
+                /* PresentParameters.MultiSampleType (+16): the back buffer's, whatever its size does */
+                if (mem_is_committed(pp + 16)) {
+                    g_bb_ms = MR32(pp + 16) ? 8u : 0;
+                    fprintf(stderr, "com: Reset %ux%u, anti-aliasing %s\n", nw, nh, g_bb_ms ? "on" : "off");
+                    if (g_backbuf && MR32(g_backbuf + R_USAGE) != (4u | g_bb_ms)) {
+                        extern void gpu_rec_redefine(uint32_t id);
+                        MR32(g_backbuf + R_USAGE) = 4u | g_bb_ms;
+                        gpu_rec_redefine(g_backbuf);
+                    }
+                }
                 if (nw && nw <= 8192 && nh && nh <= 8192 && (nw != g_bb_w || nh != g_bb_h)) {
                     g_bb_w = nw;
                     g_bb_h = nh;

@@ -166,6 +166,14 @@ static Obj *obj_get(uint32_t id, int make) {
     return &g_obj[k];
 }
 
+/* a surface whose flags changed (the back buffer at a Reset): the page is told of it again before its next use */
+void gpu_rec_redefine(uint32_t id) {
+    pthread_mutex_lock(&g_lock);
+    Obj *o = obj_get(id, 0);
+    if (o) o->sent = 0;
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void send_bytes(uint32_t op, uint32_t id, uint32_t off, uint32_t addr, uint32_t n) {
     while (n) {
         uint32_t k = n < CHUNK ? n : CHUNK;

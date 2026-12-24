@@ -26,11 +26,11 @@ interface Tex {
   id: number; type: number; w: number; h: number; levels: number; fmt: number; usage: number;
   gpu: GPUTexture; format: GPUTextureFormat; conv: Conv; view: GPUTextureView; dim: number;
 }
-interface Surf { id: number; parent: number; index: number; w: number; h: number; fmt: number; usage: number; own?: GPUTexture; format?: GPUTextureFormat }
+interface Surf { id: number; parent: number; index: number; w: number; h: number; fmt: number; usage: number; own?: GPUTexture; format?: GPUTextureFormat; ms?: GPUTexture }
 interface Buf { id: number; kind: number; len: number; fmt: number; gpu: GPUBuffer; shadow: Uint8Array; used: number; dyn: boolean; copies: { serial: number; lo: number; hi: number; at: number }[] }
 interface El { stream: number; offset: number; type: number; usage: number; index: number }
 interface Shader { kind: number; mod: GPUShaderModule | null; ins: number[]; samp: number; vsamp: number; err: string; nk: number }
-interface Target { view: GPUTextureView; tex: GPUTexture; w: number; h: number; format: GPUTextureFormat; key: string; texId: number }
+interface Target { view: GPUTextureView; tex: GPUTexture; w: number; h: number; format: GPUTextureFormat; key: string; texId: number; ms?: GPUTextureView }
 
 export interface PlayerStats { frames: number; draws: number; skipped: number; passes: number; pipelines: number; submits: number; errors: number; notes: string[];
   texMB: number; bufMB: number; textures: number; buffers: number;
@@ -290,7 +290,7 @@ export class Player {
   private lastSx = -1; private lastSy = -1; private lastSw = -1; private lastSh = -1;
   private lastStencilRef = -1; private lastBlendConst = -1;
   private lastRt0 = -1; private lastRt1 = -1; private lastRt2 = -1; private lastRt3 = -1; private lastDs = -1;
-  private lastTargets: { cols: (Target | null)[]; depth: Target | null; w: number; h: number; fmtKey: string } | null = null;
+  private lastTargets: { cols: (Target | null)[]; depth: Target | null; w: number; h: number; fmtKey: string; samples: number } | null = null;
   private vDeclCache = new Map<string, { streams: number[]; slots: Map<number, GPUVertexAttribute[]>; missing: number[]; consts: Record<string, number>; baseKey: string }>();
   private vLayoutCache = new Map<string, { vbl: GPUVertexBufferLayout[]; key: string; valid: boolean; badStride: boolean }>();
   private recentRing = new Int32Array(40 * 3);
@@ -443,6 +443,7 @@ export class Player {
   }
 
   private defSurf(id: number, parent: number, index: number, w: number, h: number, fmt: number, usage: number) {
+    if (this.surfs.has(id)) this.free(id);
     this.surfs.set(id, { id, parent, index, w, h, fmt, usage });
     if (usage & 4) this.bb = id;
     if ((usage & 2) && !parent) {
@@ -459,6 +460,9 @@ export class Player {
       s.format = format;
       s.own = this.dev.createTexture({ label: `surf ${s.id.toString(16)}`, size: [s.w, s.h], format,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
+      // multisampled (the game's anti-aliasing): drawn into 4 samples, which each pass resolves into s.own, what
+      // everything else reads
+      if ((s.usage & 8) && !depth) s.ms = this.dev.createTexture({ label: `surf ${s.id.toString(16)} 4x`, size: [s.w, s.h], format, sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT });
     }
     return s.own;
   }
@@ -480,7 +484,7 @@ export class Player {
             w: Math.max(1, p.w >> mip), h: Math.max(1, p.h >> mip), format: p.format, key, texId: p.id };
     } else {
       const own = this.surfOwn(s)!;
-      t = { tex: own, view: own.createView(), w: s.w, h: s.h, format: s.format!, key, texId: 0 };
+      t = { tex: own, view: own.createView(), w: s.w, h: s.h, format: s.format!, key, texId: 0, ms: s.ms?.createView() };
     }
     this.views.set(key, t);
     return t;
@@ -537,7 +541,7 @@ export class Player {
     const b = this.bufs.get(id);
     if (b) { this.flushIfUsed(b.gpu); b.gpu.destroy(); this.bufs.delete(id); }
     const s = this.surfs.get(id);
-    if (s) { if (s.own) { this.flushIfUsed(s.own); s.own.destroy(); } this.surfs.delete(id); }
+    if (s) { if (s.own) { this.flushIfUsed(s.own); s.own.destroy(); s.ms?.destroy(); } this.surfs.delete(id); }
     for (const [k, v] of this.views) if (v.texId === id || k === `${id}`) this.views.delete(k);
     if (this.decls.delete(id) || this.shaders.delete(id)) { this.vDeclCache.clear(); this.vLayoutCache.clear(); }
     if (t || b) { this.texBytes.delete(id); this.memStats(); }
@@ -575,7 +579,7 @@ export class Player {
   }
 
   /** the render targets the state names, as one pass's attachments */
-  private targets(): { cols: (Target | null)[]; depth: Target | null; w: number; h: number; fmtKey: string } | null {
+  private targets(): { cols: (Target | null)[]; depth: Target | null; w: number; h: number; fmtKey: string; samples: number } | null {
     const cols: (Target | null)[] = [];
     let w = 0, h = 0;
     for (let i = 0; i < 4; i++) {
@@ -589,19 +593,22 @@ export class Player {
     if (depth && !depth.format.startsWith('depth')) depth = null;
     if (!w && depth) { w = depth.w; h = depth.h; }
     if (!w) return null;
-    if (depth && (depth.w !== w || depth.h !== h)) {
+    // one sample count for a pass: with a multisampled colour target, the others and the depth must be too
+    const samples = cols.some(c => c?.ms) ? 4 : 1;
+    if (samples > 1) for (let i = 0; i < 4; i++) if (cols[i] && !cols[i]!.ms) cols[i] = null;
+    if (depth && (samples > 1 || depth.w !== w || depth.h !== h)) {
       // D3D9 lets a depth surface be larger than the target; WebGPU wants one size: a depth of the target's own
-      const k = `${this.ds}:${w}x${h}`;
+      const k = `${this.ds}:${w}x${h}:${samples}`;
       let d = this.scratchDepth.get(k);
       if (!d) {
-        const tex = this.dev.createTexture({ size: [w, h], format: 'depth24plus-stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+        const tex = this.dev.createTexture({ size: [w, h], format: 'depth24plus-stencil8', sampleCount: samples, usage: GPUTextureUsage.RENDER_ATTACHMENT });
         d = { tex, view: tex.createView(), w, h, format: 'depth24plus-stencil8', key: k, texId: 0 };
         this.scratchDepth.set(k, d);
       }
       depth = d;
     }
     const fmtKey = `${cols[0]?.format ?? ''},${cols[1]?.format ?? ''},${cols[2]?.format ?? ''},${cols[3]?.format ?? ''}`;
-    return { cols, depth, w, h, fmtKey };
+    return { cols, depth, w, h, fmtKey: `${fmtKey},${samples}`, samples };
   }
 
   private beginPass(clear?: { flags: number; color: GPUColor; z: number; stencil: number }) {
@@ -619,7 +626,7 @@ export class Player {
     this.endPass();
     const enc = this.encoder();
     const cc = (c: Target | null): GPURenderPassColorAttachment | null => c ? {
-      view: c.view, loadOp: clear && (clear.flags & 1) ? 'clear' : 'load', storeOp: 'store', clearValue: clear?.color } : null;
+      view: c.ms ?? c.view, resolveTarget: c.ms ? c.view : undefined, loadOp: clear && (clear.flags & 1) ? 'clear' : 'load', storeOp: 'store', clearValue: clear?.color } : null;
     const desc: GPURenderPassDescriptor = { colorAttachments: T.cols.map(cc) };
     if (T.depth) desc.depthStencilAttachment = {
       view: T.depth.view,
@@ -656,13 +663,13 @@ export class Player {
     const tgt = dst ?? T.cols[0];
     if (!tgt) return;
     const fmt = tgt.format;
-    const pk = `${kind}:${fmt}`;
+    const samples = tgt.ms ? 4 : 1, pk = `${kind}:${fmt}:${samples}`;
     let pipe = this.quadPipes.get(pk);
     if (!pipe) {
       const t0 = performance.now();
       pipe = this.dev.createRenderPipeline({ layout: this.dev.createPipelineLayout({ bindGroupLayouts: [this.quadL] }),
         vertex: { module: this.quadMod, entryPoint: 'vs' }, fragment: { module: this.quadMod, entryPoint: kind, targets: [{ format: fmt }] },
-        primitive: { topology: 'triangle-strip' } });
+        primitive: { topology: 'triangle-strip' }, multisample: { count: samples } });
       this.addPipe(performance.now() - t0);
       this.quadPipes.set(pk, pipe);
     }
@@ -676,7 +683,7 @@ export class Player {
       { binding: 1, resource: src?.view ?? (this.blackView ??= this.black.createView()) }, { binding: 2, resource: this.sampler(src?.linear ? 'q:l' : 'q:p') }] });
     this.endPass();
     const enc = this.encoder();
-    const pass = enc.beginRenderPass({ colorAttachments: [{ view: tgt.view, loadOp: 'load', storeOp: 'store' }] });
+    const pass = enc.beginRenderPass({ colorAttachments: [{ view: tgt.ms ?? tgt.view, resolveTarget: tgt.ms ? tgt.view : undefined, loadOp: 'load', storeOp: 'store' }] });
     pass.setPipeline(pipe); pass.setBindGroup(0, bg);
     pass.setViewport(0, 0, W, H, 0, 1);
     pass.draw(4); pass.end();
@@ -897,6 +904,7 @@ export class Player {
         layout,
         vertex: { module: VS.mod, entryPoint: 'main', buffers: vbl, constants: consts },
         fragment: { module: PS.mod, entryPoint: 'main', targets: fmts.map((f, i) => f ? { format: f, blend: blendS && !f.endsWith('32float') ? blendS : undefined, writeMask: cw[i] & 15 } : null) },
+        multisample: { count: T.samples },
         primitive: { topology: topo, stripIndexFormat: strip && (indexed || up?.idx !== undefined) ? ifmt : undefined, cullMode: cull, frontFace: front },
         depthStencil: T.depth ? {
           format: 'depth24plus-stencil8', depthWriteEnabled: depthOn && R[14] !== 0, depthCompare: depthOn ? CMP[R[23]] ?? 'less-equal' : 'always',
