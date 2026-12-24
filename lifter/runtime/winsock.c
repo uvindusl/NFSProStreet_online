@@ -6,6 +6,7 @@
  */
 #include "rt.h"
 #include "cpu.h"
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -745,6 +746,7 @@ int ws2_call(CPU *c, const char *n, uint32_t *out_r) {
     } else if (!strcmp(n, "WSACloseEvent") || !strcmp(n, "WSASetEvent") || !strcmp(n, "WSAResetEvent")) {
         r = 1;
     } else if (!strcmp(n, "WSAWaitForMultipleEvents")) {
+        usleep(10000);   /* no events come: a network thread waiting for ever must not spin */
         r = 0x102u; /* WSA_WAIT_TIMEOUT */
     } else if (!strcmp(n, "WSAGetOverlappedResult")) {
         r = 0;
