@@ -118,6 +118,13 @@ int ws2_call(CPU *c, const char *n, uint32_t *out_r) { (void)c; (void)n; (void)o
 /* the GPU command stream is off here (gpu_rec.c is not part of this test) */
 int gpu_rec_enabled(void) { return 0; }
 void gpu_rec_call(struct CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r) { (void)c; (void)iface; (void)m; (void)nm; (void)r; }
+void gpu_rec_constf(int is_ps, uint32_t first, uint32_t n, const float *v, uint64_t tag) { (void)is_ps; (void)first; (void)n; (void)v; (void)tag; }
+int gpu_rec_const_same(int is_ps, uint32_t first, uint32_t n, uint64_t tag) { (void)is_ps; (void)first; (void)n; (void)tag; return 0; }
+int gpu_rec_tex_same(uint32_t sampler, uint32_t tex) { (void)sampler; (void)tex; return 0; }
+int gpu_rec_shader_same(int is_ps, uint32_t shader) { (void)is_ps; (void)shader; return 0; }
+void gpu_rec_redefine(uint32_t id) { (void)id; }
+/* the lifted function whose results gamefixes.c keeps */
+void sub_005a1c60(struct CPU *c) { (void)c; }
 
 /* Mock wndproc to verify DispatchMessageA callback */
 static uint32_t s_mock_wndproc_called = 0;
