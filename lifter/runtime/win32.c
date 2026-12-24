@@ -883,6 +883,7 @@ void gfx_prefs_tick(long frame) {
         for (int i = 0; i < n; i++) {
             uint32_t v, max = MR32(lim + k_gfx[i].off);
             if (!reg_get(k_gfx[i].name, &v)) v = k_gfx[i].def;
+            { const char *e = getenv(k_gfx[i].name); if (e && *e) v = (uint32_t)atoi(e); }   /* for this run only (benchmarks) */
             if (k_gfx[i].capped && v > max) v = max;
             if (v > 16u) v = k_gfx[i].def;
             MR32(set + k_gfx[i].off) = last[i] = v;
@@ -1528,7 +1529,7 @@ static uint32_t call_guest(CPU *c, uint32_t fn, int nargs, const uint32_t *args)
  * matrix functions stood near the end of: 10% of the drawing thread in a race went on walking to them.  Each does what
  * its branch in the chain does. */
 enum { HOT_UNREAD = 0, HOT_NONE, HOT_MULT, HOT_TRANSPOSE, HOT_MUL, HOT_VEC4, HOT_MEMCPY, HOT_MEMMOVE, HOT_MEMSET, HOT_ENTER,
-       HOT_LEAVE, HOT_TLSGET, HOT_TID, HOT_XCHG, HOT_XADD, HOT_CMPXCHG, HOT_INC, HOT_DEC, HOT_QPC, HOT_SQRT, HOT_SIN, HOT_COS };
+       HOT_LEAVE, HOT_TLSGET, HOT_TID, HOT_XCHG, HOT_XADD, HOT_CMPXCHG, HOT_INC, HOT_DEC, HOT_QPC, HOT_SQRT, HOT_SIN, HOT_COS, HOT_SLEEPEX };
 static uint8_t g_hot[1024];
 static int hot_kind(uint32_t idx, const char *n) {
     static const struct { const char *nm; int kind; } k[] = {
@@ -1537,13 +1538,35 @@ static int hot_kind(uint32_t idx, const char *n) {
         { "EnterCriticalSection", HOT_ENTER }, { "LeaveCriticalSection", HOT_LEAVE }, { "TlsGetValue", HOT_TLSGET },
         { "GetCurrentThreadId", HOT_TID }, { "InterlockedExchange", HOT_XCHG }, { "InterlockedExchangeAdd", HOT_XADD },
         { "InterlockedCompareExchange", HOT_CMPXCHG }, { "InterlockedIncrement", HOT_INC }, { "InterlockedDecrement", HOT_DEC },
-        { "QueryPerformanceCounter", HOT_QPC }, { "_CIsqrt", HOT_SQRT }, { "_CIsin", HOT_SIN }, { "_CIcos", HOT_COS },
+        { "QueryPerformanceCounter", HOT_QPC }, { "_CIsqrt", HOT_SQRT }, { "_CIsin", HOT_SIN }, { "_CIcos", HOT_COS }, { "SleepEx", HOT_SLEEPEX },
     };
     if (idx >= sizeof g_hot) return HOT_NONE;
     int h = HOT_NONE;
     if (!g_trace) for (unsigned i = 0; i < sizeof k / sizeof *k; i++) if (!strcmp(n, k[i].nm)) h = k[i].kind;
     g_hot[idx] = (uint8_t)h;
     return h;
+}
+/* The game's main thread waits for the drawing thread at the end of each frame by calling SleepEx(0) until the word at
+ * FRAME_BUSY is no longer 1 (sub_004b0340), which kept a processor core busy for half of the time.  It sleeps on the word
+ * instead, and is woken by the drawing thread's next call after it clears the word (sub_004b0100 reads the clock); at the
+ * latest it looks again after 1 ms.  PROSTREET_SPIN=1 waits as the game does. */
+#define FRAME_BUSY 0x00bfc020u
+static int frame_sleep(const CPU *c) {
+#ifdef __wasm__
+    static int spin = -1;
+    if (c->eip != 0x0090489fu || MR32(c->esp + 8) != 0x004b0393u) return 0;
+    if (spin < 0) { const char *e = getenv("PROSTREET_SPIN"); spin = e && *e == '1'; }
+    if (spin) return 0;
+    __builtin_wasm_memory_atomic_wait32((int *)(g_mem + FRAME_BUSY), 1, 1000 * 1000);
+    return 1;
+#else
+    return 0;
+#endif
+}
+static inline void frame_wake(const CPU *c) {
+#ifdef __wasm__
+    if (c->eip == 0x004b0266u) __builtin_wasm_memory_atomic_notify((int *)(g_mem + FRAME_BUSY), 1u << 30);
+#endif
 }
 #define GF(a) ((void *)(uintptr_t)(g_mem + (a)))
 /* 1 if it was one of them, with *ret set */
@@ -1570,7 +1593,9 @@ static inline int win32_hot(CPU *c, int kind, uint32_t *ret) {
         break;
     case HOT_INC: r = __atomic_add_fetch((uint32_t *)(g_mem + A(0)), 1u, __ATOMIC_SEQ_CST); break;
     case HOT_DEC: r = __atomic_sub_fetch((uint32_t *)(g_mem + A(0)), 1u, __ATOMIC_SEQ_CST); break;
+    case HOT_SLEEPEX: if (A(0)) return 0; if (!frame_sleep(c)) sched_yield(); break;
     case HOT_QPC: {
+        frame_wake(c);
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t v = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100ull;
@@ -1593,7 +1618,7 @@ int win32_call(CPU *c, uint32_t idx) {
 
     POP32(c->eip);                 /* the caller's return address */
     const uint32_t ret_eip = c->eip;
-    g_calls[idx]++;
+    if (!g_dbg_off) g_calls[idx]++;     /* (counted only when debugging: the busy threads shared its cache lines) */
     if (g_dbg_off) {
         int kind = idx < sizeof g_hot ? g_hot[idx] : HOT_NONE;
         uint32_t hr;

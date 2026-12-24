@@ -135,11 +135,55 @@ int gamefix_hook(CPU *c, uint32_t ip) {
     return 0;
 }
 
+/* The width of a line of text (sub_005a1c60: thiscall on the font; string, flags, longest width, whether to stop at a
+ * word).  The game's layout measures every string on the screen again for every frame, letter by letter with a search
+ * for each pair: a fifth of the main thread's time in the race day's venue.  The answers are kept, found by the string,
+ * the arguments and the font's header; every 256th use measures again, in case a font's tables changed under it.
+ * Returns 1 with the width on the FPU stack.  PROSTREET_TEXT_WIDTHS=0 turns it off, =2 checks every answer. */
+void sub_005a1c60(CPU *c);
+static int text_width(CPU *c) {
+    typedef struct { uint64_t key; float w; uint32_t uses; } Kept;
+    static Kept *kept; static CPU *owner; static int on = -1, inside;
+    static unsigned long checked, wrong;
+    if (on < 0) { const char *e = getenv("PROSTREET_TEXT_WIDTHS"); on = e ? atoi(e) : 1; }
+    if (!on) return 0;
+    if (!owner) { CPU *none = NULL; __atomic_compare_exchange_n(&owner, &none, c, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }
+    if (owner != c || inside) return 0;                        /* one thread's, so no lock */
+    enum { N = 4096 };
+    if (!kept && !(kept = calloc(N, sizeof *kept))) return 0;
+    const uint32_t font = c->ecx, str = MR32(c->esp + 4);
+    if (!str || !font) return 0;
+    const uint32_t tab = MR32(font + 0x18);
+    uint64_t h = 0xcbf29ce484222325ull;
+    #define MIX(v) (h = (h ^ (uint32_t)(v)) * 0x9e3779b97f4a7c15ull, h ^= h >> 29)
+    MIX(font); MIX(tab); MIX(MR32(c->esp + 8)); MIX(MR32(c->esp + 12)); MIX(MR8(c->esp + 16) | MR8(0xab256eu) << 8);
+    if (tab) for (uint32_t o = 8; o < 0x20; o += 4) MIX(MR32(tab + o));
+    uint32_t n = 0;
+    for (uint32_t ch; n < 1024 && (ch = MR16(str + 2 * n)); n++) MIX(ch);
+    #undef MIX
+    if (n == 1024) return 0;
+    h |= 1;
+    Kept *k = &kept[h >> 32 & (N - 1)];
+    const int have = k->key == h && ++k->uses & 255;
+    if (have && on != 2) {
+        FPUSH((double)k->w);
+        POP32(c->eip); c->esp += 16;
+        return 1;
+    }
+    inside = 1; sub_005a1c60(c); inside = 0;
+    const float w = (float)ST(0);
+    if (on == 2 && have && (checked++, memcmp(&w, &k->w, 4)) && wrong++ < 5) fprintf(stderr, "text widths: kept %g, now %g\n", k->w, w);
+    if (on == 2 && have && checked % 100000 == 0) fprintf(stderr, "GRCHECK: text widths checked %lu, wrong %lu\n", checked, wrong);
+    k->key = h; k->w = w; k->uses = 0;
+    return 1;
+}
+
 /* Sites where the hook may finish the function (HOOK_RETURN_SITE; the lifted
  * code returns when this returns nonzero, after the hook popped the return
  * address and set eax). */
 int gamefix_hook_ret(CPU *c, uint32_t ip) {
     switch (ip) {
+    case HOOK_RETURN_SITE(0x005a1c60): return text_width(c);
     /* The screen's aspect ratio (sub_004bcae0, returned on the FPU stack).
      * Here it took the branch that returns the float at 0x00ac73b8, which is
      * 0: the game treated every screen as 4:3, so a 16:9 picture was the 4:3

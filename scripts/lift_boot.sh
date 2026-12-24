@@ -30,5 +30,8 @@ python3 scripts/boot_seeds.py "$PE" lifter/seeds-boot.txt
 HOOKS="$( { grep -ohE 'HOOK_SITE\(0x[0-9a-f]{8}\)' lifter/runtime/*.c || true; } | sed -E 's/HOOK_SITE\((0x[0-9a-f]+)\)/\1/' | sort -u | paste -sd, -)"
 # Return hooks: every HOOK_RETURN_SITE(0x...) (the hook may finish the function)
 HOOKRET="$( { grep -ohE 'HOOK_RETURN_SITE\(0x[0-9a-f]{8}\)' lifter/runtime/*.c || true; } | sed -E 's/HOOK_RETURN_SITE\((0x[0-9a-f]+)\)/\1/' | sort -u | paste -sd, -)"
+# LREGS, X87OPT: the registers, flags and (within a block) the FPU stack as C locals (lifter/tools/lregs.py); 0 turns
+# either off.  The .text and SecuROM code both run with them; the flags still go with every call and return.
+LREGS="${LREGS:-1}" X87OPT="${X87OPT:-1}" \
 GENOUT="$GEN" HOOKS="$HOOKS" HOOKRET="$HOOKRET" SEEDS=lifter/seeds-boot.txt RELOCS=lifter/relocs-empty.txt JTSWITCH=1 PUSHRET=1 CALLCHK=${CALLCHK:-1} \
     python3 lifter/tools/genall.py "$PE" "$NSHARD"

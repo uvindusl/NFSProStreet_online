@@ -54,6 +54,8 @@ typedef struct {
     int nlit; float *lit;                   /* CLIT, as floats */
     int ncode; uint32_t *code;              /* FXLC instructions (after the count) */
     int nins;
+    uint64_t seen[32], ver;                 /* the inputs' versions at the last run, and that run's own (val_ver) */
+    struct PresRegs *kept;                  /* what it left; NULL before the first run or if that failed */
 } FxPres;
 
 typedef struct {
@@ -74,7 +76,8 @@ typedef struct FxParam {
     uint32_t name_va, sem_va, handle;
     uint32_t type, cls, rows, cols, elements, flags;
     uint32_t n;                             /* value dwords: rows*cols*max(1,elements) */
-    uint32_t *val;                          /* numeric value, row-major per element */
+    uint32_t *val;                          /* numeric value, row-major per element (after its version: val_ver) */
+    int blur;                               /* cvBlurParams, which is kept 0 */
     uint32_t tex;                           /* texture parameters: the guest texture */
     uint32_t nstates;                       /* sampler parameters */
     FxState *states;
@@ -82,6 +85,12 @@ typedef struct FxParam {
     struct FxParam *ann;
     uint32_t *elem_handles;
 } FxParam;
+
+/* A value's version, a number no other value or earlier content ever had, is kept in front of it, so that effects which
+ * share a value share its version.  upload() leaves out constants whose registers still hold the same version. */
+static uint64_t g_val_ver;
+static uint64_t *val_ver(const uint32_t *val) { return (uint64_t *)(uintptr_t)(val - 2); }
+static void val_written(uint32_t *val) { *val_ver(val) = __atomic_add_fetch(&g_val_ver, 1, __ATOMIC_RELAXED); }
 
 typedef struct {
     char *name; uint32_t name_va, handle, nann, nstates;
@@ -181,8 +190,10 @@ static void read_value(Fx *fx, FxParam *p, uint32_t toff, uint32_t voff) {
         uint32_t per = p->rows * p->cols, ne = p->elements ? p->elements : 1;
         if (!per || per > 16 || ne > 4096) { fx->ok = 0; return; }
         p->n = per * ne;
-        p->val = calloc(p->n, 4);
+        p->val = calloc(p->n + 2, 4);
         if (!p->val) { fx->ok = 0; return; }
+        p->val += 2; val_written(p->val);
+        p->blur = p->name && !strcasecmp(p->name, "cvBlurParams");
         for (uint32_t i = 0; i < p->n; i++) p->val[i] = dw(fx, 8 + voff + 4 * i);
     } else if (p->cls == 4 && p->type >= 10 && p->type <= 14) {     /* sampler { nstates, states } */
         uint32_t o = 8 + voff;
@@ -516,7 +527,7 @@ int fx_create(uint32_t obj, uint32_t name_va, uint32_t pool) {
             for (uint32_t j = 0; j < of->nparams; j++)
                 if ((of->params[j].flags & 1u) && of->params[j].val && of->params[j].name &&
                     of->params[j].n == q->n && !strcmp(of->params[j].name, q->name)) { m = &of->params[j]; break; }
-            if (m) { free(q->val); q->val = m->val; nshared++; break; }
+            if (m) { free(q->val - 2); q->val = m->val; nshared++; break; }
         }
     }
     pthread_mutex_unlock(&g_fx_lock);
@@ -676,7 +687,7 @@ static int constf_direct(const Fx *fx) {
  * register's table and offset), the table and the component offset.  Tables:
  * 1 literals, 2 inputs, 4 outputs (the shader's float constants), 7 temps. */
 enum { PR_REGS = 256 * 4 };
-typedef struct { float in[PR_REGS], tmp[PR_REGS], out[PR_REGS]; uint8_t written[256]; } PresRegs;
+typedef struct PresRegs { float in[PR_REGS], tmp[PR_REGS], out[PR_REGS]; uint8_t written[256]; } PresRegs;
 
 static float *pres_slot(FxPres *pr, PresRegs *r, uint32_t table, uint32_t off) {
     static float zero;
@@ -788,27 +799,40 @@ static int pres_run(FxPres *pr, PresRegs *r) {
 static void upload_pres(CPU *c, Fx *fx, FxShader *sh, int direct) {
     FxPres *pr = sh->pres;
     if (!pr) return;
-    PresRegs *r = calloc(1, sizeof *r);
-    if (!r) return;
-    for (int i = 0; i < pr->nin; i++) {
-        FxConst *k = &pr->in[i];
-        if (k->param < 0 || k->regset != 2 || !k->count || k->reg + k->count > 256) continue;
-        FxParam *p = &fx->params[k->param];
-        if (p->val) param_regs(k, p, r->in + k->reg * 4);
+    int same = pr->kept != NULL && pr->nin <= 32;
+    for (int i = 0; i < pr->nin && i < 32; i++) {
+        const FxConst *k = &pr->in[i];
+        uint64_t v = k->param >= 0 && fx->params[k->param].val ? *val_ver(fx->params[k->param].val) : 0;
+        if (pr->seen[i] != v) { pr->seen[i] = v; same = 0; }
     }
-    if (pres_run(pr, r)) {
-        for (uint32_t reg = 0; reg < 256; ) {
-            if (!r->written[reg]) { reg++; continue; }
-            uint32_t end = reg;
-            while (end < 256 && r->written[end]) end++;
-            if (direct) { gpu_rec_constf(sh->is_ps, reg, end - reg, r->out + reg * 4); reg = end; continue; }
-            memcpy(g_mem + fx->scratch, r->out + reg * 4, (end - reg) * 16);
-            uint32_t a[3] = { reg, fx->scratch, end - reg };
-            sm(c, fx, sh->is_ps ? SM_PSF : SM_VSF, 3, a);
-            reg = end;
+    PresRegs *r = pr->kept;
+    if (!same) {
+        if (r) memset(r, 0, sizeof *r); else r = calloc(1, sizeof *r);
+        pr->kept = NULL;
+        if (!r) return;
+        for (int i = 0; i < pr->nin; i++) {
+            FxConst *k = &pr->in[i];
+            if (k->param < 0 || k->regset != 2 || !k->count || k->reg + k->count > 256) continue;
+            FxParam *p = &fx->params[k->param];
+            if (p->val) param_regs(k, p, r->in + k->reg * 4);
         }
+        if (!pres_run(pr, r)) { free(r); return; }
+        pr->kept = r; pr->ver = __atomic_add_fetch(&g_val_ver, 1, __ATOMIC_RELAXED);
     }
-    free(r);
+    for (uint32_t reg = 0; reg < 256; ) {
+        if (!r->written[reg]) { reg++; continue; }
+        uint32_t end = reg;
+        while (end < 256 && r->written[end]) end++;
+        if (direct) {
+            const uint64_t tag = pr->ver << 20;
+            if (!gpu_rec_const_same(sh->is_ps, reg, end - reg, tag)) gpu_rec_constf(sh->is_ps, reg, end - reg, r->out + reg * 4, tag);
+            reg = end; continue;
+        }
+        memcpy(g_mem + fx->scratch, r->out + reg * 4, (end - reg) * 16);
+        uint32_t a[3] = { reg, fx->scratch, end - reg };
+        sm(c, fx, sh->is_ps ? SM_PSF : SM_VSF, 3, a);
+        reg = end;
+    }
 }
 
 /* cfScaleUVs scales the car effects' compressed texture coordinates (the
@@ -837,10 +861,13 @@ static void upload(CPU *c, Fx *fx, FxShader *sh) {
         FxParam *p = &fx->params[k->param];
         if (k->regset == 2 && p->val && k->count && k->count <= 256) {
             if (direct) {
+                /* what the registers would get depends on the value, the first register and the constant's shape */
+                uint64_t tag = *val_ver(p->val) << 20 | (k->reg & 255u) << 11 | (k->cls == 3 ? 1024u : 0) | (p->cls == 2 ? 512u : 0) | (p->cols & 7u) << 6 | (k->cols & 7u) << 3 | (k->rows & 7u);
+                if (gpu_rec_const_same(sh->is_ps, k->reg, k->count, tag)) continue;
                 float regs[256 * 4];
                 param_regs(k, p, regs);
                 uv_scale_standin(k, regs);
-                gpu_rec_constf(sh->is_ps, k->reg, k->count, regs);
+                gpu_rec_constf(sh->is_ps, k->reg, k->count, regs, tag);
                 continue;
             }
             param_regs(k, p, (float *)(g_mem + fx->scratch));
@@ -1013,6 +1040,7 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
                 for (int i = 0; i < 16; i++) fprintf(stderr, "%s%.3f", i % 4 ? " " : " | ", f[i]);
                 fprintf(stderr, "\n");
             }
+            uint32_t chg = 0;
             if (m == 21) memcpy(g_mem + A(2), dst, bytes);
             else if (m == 78 && p->cls == 2 && p->rows == p->cols && !(off & 3)) {
                 /* SetRawValue takes a matrix in the layout the shader's registers
@@ -1021,22 +1049,25 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
                  * are kept row-major here, so store the transpose. */
                 uint32_t dim = p->cols, per = dim * dim;
                 if (dim == 4 && !(off & 63) && !(bytes & 63)) {          /* whole 4x4 matrices: nearly every call */
-                    for (uint32_t i = 0; i < bytes; i += 64) for (uint32_t w = 0; w < 16; w++)
-                        dst[(off + i) / 4 + (w & 3) * 4 + (w >> 2)] = MR32(A(2) + i + 4 * w);
+                    for (uint32_t i = 0; i < bytes; i += 64) for (uint32_t w = 0; w < 16; w++) {
+                        uint32_t *to = &dst[(off + i) / 4 + (w & 3) * 4 + (w >> 2)], v = MR32(A(2) + i + 4 * w);
+                        chg |= *to ^ v; *to = v;
+                    }
                 } else
                 for (uint32_t i = 0; i + 4 <= bytes; i += 4) {
                     uint32_t j = (off + i) / 4, e = j / per, w = j % per;
-                    dst[e * per + (w % dim) * dim + w / dim] = MR32(A(2) + i);
+                    dst[e * per + (w % dim) * dim + w / dim] = MR32(A(2) + i); chg = 1;
                 }
             }
-            else memcpy((uint8_t *)dst + off, g_mem + A(2), bytes);
-            if (m != 21 && !strcasecmp(p->name, "cvBlurParams")) memset(dst, 0, 4u * n);
+            else if (memcmp((uint8_t *)dst + off, g_mem + A(2), bytes)) { memcpy((uint8_t *)dst + off, g_mem + A(2), bytes); chg = 1; }
+            if (m != 21 && p->blur) { memset(dst, 0, 4u * n); chg = 1; }
+            if (chg) val_written(p->val);
         } else if (m != 78 && resolve(fx, A(1), &ref) && ref.p && ref.p->cls == 4 && A(2) && mem_is_committed(A(2))) {
             if (m == 20) ref.p->tex = MR32(A(2)); else MR32(A(2)) = ref.p->tex;   /* a texture as a value */
         } else r = D3DERR_INVALIDCALL;
         break;
     case 22: case 26: case 30:                                /* SetBool, SetInt, SetFloat */
-        if ((p = num_param(fx, A(1), &dst, &n))) set_comp(p, dst, m == 22 ? 1 : m == 26 ? 2 : 3, !strcasecmp(p->name, "cvBlurParams") ? 0 : A(2));
+        if ((p = num_param(fx, A(1), &dst, &n))) { set_comp(p, dst, m == 22 ? 1 : m == 26 ? 2 : 3, p->blur ? 0 : A(2)); val_written(p->val); }
         else r = D3DERR_INVALIDCALL;
         break;
     case 23: case 27: case 31:                                /* GetBool, GetInt, GetFloat */
@@ -1051,6 +1082,7 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
                 if (get) MR32(A(2) + 4 * i) = get_comp(p, dst[i], kind);
                 else set_comp(p, &dst[i], kind, MR32(A(2) + 4 * i));
             }
+            if (!get) val_written(p->val);
         } else r = D3DERR_INVALIDCALL;
         break;
     case 34: case 35: case 36: case 37:                       /* Set/GetVector, Set/GetVectorArray */
@@ -1061,8 +1093,9 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
             for (uint32_t e = 0; e < cnt && (e + 1) * per <= n; e++)
                 for (uint32_t q = 0; q < comps; q++) {
                     if (m & 1) MR32(A(2) + 16 * e + 4 * q) = get_comp(p, dst[e * per + q], 3);
-                    else set_comp(p, &dst[e * per + q], 3, !strcasecmp(p->name, "cvBlurParams") ? 0 : MR32(A(2) + 16 * e + 4 * q));
+                    else set_comp(p, &dst[e * per + q], 3, p->blur ? 0 : MR32(A(2) + 16 * e + 4 * q));
                 }
+            if (!(m & 1)) val_written(p->val);
         } else r = D3DERR_INVALIDCALL;
         break;
     case 38: case 39: case 40: case 41: case 42: case 43:     /* matrices; 44-49 the transposed forms */
@@ -1083,6 +1116,7 @@ int fx_call(CPU *c, uint32_t self, unsigned m, uint32_t *ret) {
                     else if (in) set_comp(p, &dst[e * per + row * p->cols + col], 3, MR32(g));
                 }
             }
+            if (!get) val_written(p->val);
         } else r = D3DERR_INVALIDCALL;
         break;
     case 50: break;                                           /* SetString */

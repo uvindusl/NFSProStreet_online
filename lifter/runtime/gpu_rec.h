@@ -118,5 +118,7 @@ struct CPU;
 void gpu_rec_call(struct CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r);
 int gpu_rec_enabled(void);
 /* SetVertexShaderConstantF (is_ps 0) or SetPixelShaderConstantF, from the runtime itself (d3dx_effect.c) */
-void gpu_rec_constf(int is_ps, uint32_t first, uint32_t n, const float *v);
+void gpu_rec_constf(int is_ps, uint32_t first, uint32_t n, const float *v, uint64_t tag);
+/* whether registers first .. first + n - 1 were all last set with this tag (not 0): then setting them again is nothing */
+int gpu_rec_const_same(int is_ps, uint32_t first, uint32_t n, uint64_t tag);
 #endif

@@ -417,17 +417,34 @@ static void consts_put(uint32_t op, uint32_t first, uint32_t n, uint32_t esz, vo
     for (uint32_t i = 0; i < n * esz; i += 4) memcpy(dst + i, src + i, 4);
     if (g_rec) { const uint32_t w[] = { first, n }; cmd(op, w, 2, src, n * esz); }
 }
+/* what each float register was last set to, as a number that only the same content has (d3dx_effect.c); 0: not known */
+static uint64_t g_ctag[2][256];
 static void consts(uint32_t op, uint32_t first, uint32_t n, uint32_t esz, uint32_t max, void *dst, uint32_t src) {
     if (first >= max || n > max - first || !n || !mem_range_committed(src, (uint64_t)n * esz)) return;
+    if (op == GR_VSC || op == GR_PSC) for (uint32_t i = 0; i < n; i++) g_ctag[op == GR_PSC][first + i] = 0;
     consts_put(op, first, n, esz, dst, g_mem + src);
 }
 
 /* Set{Vertex,Pixel}ShaderConstantF from the runtime itself (d3dx_effect.c), without a call through the guest */
-void gpu_rec_constf(int is_ps, uint32_t first, uint32_t n, const float *v) {
+int gpu_rec_const_same(int is_ps, uint32_t first, uint32_t n, uint64_t tag) {
+    if (first >= 256 || n > 256 - first) return 0;
+    const uint64_t *t = &g_ctag[is_ps != 0][first];
+    for (uint32_t i = 0; i < n; i++) if (t[i] != tag) return 0;
+#ifdef GR_CHECK
+    return 0;
+#endif
+    return 1;
+}
+void gpu_rec_constf(int is_ps, uint32_t first, uint32_t n, const float *v, uint64_t tag) {
     uint32_t max = is_ps ? 224 : 256;
     if (first >= max || n > max - first || !n) return;
     pthread_mutex_lock(&g_lock);
     begin_if_due();
+#ifdef GR_CHECK
+    { static unsigned long skips, wrong; int all = 1; for (uint32_t i = 0; i < n; i++) all &= g_ctag[is_ps != 0][first + i] == tag && tag;
+      if (all) { skips++; if (memcmp((is_ps ? S.psc : S.vsc)[first], v, n * 16)) wrong++; if (skips % 1000000 == 0 || (wrong && wrong < 5)) fprintf(stderr, "GRCHECK: %lu constants could be left out, wrongly: %lu\n", skips, wrong); } }
+#endif
+    for (uint32_t i = 0; i < n; i++) g_ctag[is_ps != 0][first + i] = tag;
     consts_put(is_ps ? GR_PSC : GR_VSC, first, n, 16, is_ps ? S.psc : S.vsc, (const uint8_t *)v);
     pthread_mutex_unlock(&g_lock);
 }
