@@ -1307,6 +1307,20 @@ int main(int argc, char **argv) {
                     dev, dev_obj, MR32(0x00bfc10c), cube);
         }
     }
+    /* The game takes only the sizes in its own list (11 width, height pairs at 0x00990540, tested by sub_0070b390)
+     * and starts at 800x600 asked for any other.  A size the page asks for that is not there, such as 2560x1440,
+     * takes the place of 1440x900. */
+    {
+        const char *ew = getenv("NFSU2_WIDTH"), *eh = getenv("NFSU2_HEIGHT");
+        if (ew && eh && mem_is_committed(0x00990540) && MR32(0x00990540 + 8 * 8) == 1440) {
+            uint32_t w = (uint32_t)atoi(ew), h = (uint32_t)atoi(eh), i = 0;
+            while (i < 11 && !(MR32(0x00990540 + 8 * i) == w && MR32(0x00990544 + 8 * i) == h)) i++;
+            if (i == 11 && w >= 640 && w <= 4096 && h >= 480 && h <= 4096) {
+                MR32(0x00990540 + 8 * 8) = w; MR32(0x00990544 + 8 * 8) = h;
+                fprintf(stderr, "boot: %ux%u added to the game's resolution list\n", w, h);
+            }
+        }
+    }
     if (mem_is_committed(0x00ac6f14)) {
         uint32_t rp = MR32(0x00ac6f14);
         if (rp) {
