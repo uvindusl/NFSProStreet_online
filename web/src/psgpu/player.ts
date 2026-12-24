@@ -19,6 +19,7 @@ const enum Op {
   UPDATE_TEX = 58,
 }
 const GR_MAGIC = 0x52475350;
+const HEAVY = 2400;
 const DXT1 = 0x31545844, DXT2 = 0x32545844, DXT3 = 0x33545844, DXT4 = 0x34545844, DXT5 = 0x35545844;
 
 type Conv = 'copy' | 'x8' | 'l8' | 'a8' | 'a8l8' | 'r5g6b5' | 'a4r4g4b4' | 'a1r5g5b5' | 'x1r5g5b5' | 'r8g8b8' | 'dxt' | 'none';
@@ -150,6 +151,10 @@ export class Player {
   private vkOff = -1; private pkOff = -1; private vkN = 0; private pkN = 0;
   private serial = 0;                         // the submit being recorded: its copies in the ring are gone with it
   private bb = 0; private bbDepth = 0;
+  /** A heavy frame goes to the GPU in parts: at the first pass that begins this many draws or more after the last part
+   * (0: always in one). The browser's GPU process then works on the first part while the page still makes the rest. A
+   * frame is heavy when the one before had HEAVY draws: lighter ones gain nothing, and some then show less evenly. */
+  splitAt = 1000; private sinceSubmit = 0; private frameDraws = 0; private heavy = false;
   // WebGPU
   private enc: GPUCommandEncoder | null = null; private pass: GPURenderPassEncoder | null = null; private passKey = '';
   private passTargets: Target[] = []; private passDepth: Target | null = null; private passTexIds = new Set<number>();
@@ -575,7 +580,7 @@ export class Player {
     for (const b of this.temps) b.destroy();           // freed once the GPU is done with them
     this.temps.length = 0;
     this.enc = null; this.uoff = 0; this.voff = 0; this.vkOff = this.pkOff = -1;
-    this.inSubmit.clear(); this.stats.submits++;
+    this.inSubmit.clear(); this.stats.submits++; this.sinceSubmit = 0;
   }
 
   /** the render targets the state names, as one pass's attachments */
@@ -624,6 +629,7 @@ export class Player {
       return T;
     }
     this.endPass();
+    if (this.heavy && this.splitAt && this.sinceSubmit >= this.splitAt) this.submit();
     const enc = this.encoder();
     const cc = (c: Target | null): GPURenderPassColorAttachment | null => c ? {
       view: c.ms ?? c.view, resolveTarget: c.ms ? c.view : undefined, loadOp: clear && (clear.flags & 1) ? 'clear' : 'load', storeOp: 'store', clearValue: clear?.color } : null;
@@ -1019,7 +1025,7 @@ export class Player {
         p2.drawIndexed(nverts, 1, startIndex, base - vfirst);
       }
     } else p2.draw(nverts, 1, relV ? 0 : start);
-    this.stats.draws++;
+    this.stats.draws++; this.sinceSubmit++; this.frameDraws++;
   }
 
   private ualloc(bytes: Uint8Array, n = bytes.length): number {
@@ -1125,6 +1131,7 @@ export class Player {
       if (this.inFlight < 3) this.onWorkDone?.();
     });
     this.stats.frames++;
+    this.heavy = this.frameDraws >= HEAVY; this.frameDraws = 0;
     const c4 = this.ctl / 4;
     Atomics.add(this.i32, c4 + 9, 1);
     Atomics.notify(this.i32, c4 + 9);
