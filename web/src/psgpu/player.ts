@@ -46,7 +46,7 @@ interface Target { view: GPUTextureView; tex: GPUTexture; w: number; h: number; 
    * in the frame before; the pass now; whether the picture was read since; whether the picture is older than ms */
   need?: boolean[]; ord?: number; cur?: number; read?: boolean; old?: boolean }
 
-export interface PlayerStats { frames: number; draws: number; skipped: number; lateResolves: number; passes: number; pipelines: number; submits: number; errors: number; notes: string[];
+export interface PlayerStats { frames: number; draws: number; nowhere: number; skipped: number; lateResolves: number; passes: number; pipelines: number; submits: number; errors: number; notes: string[];
   texMB: number; bufMB: number; textures: number; buffers: number;
   /** page-thread replay cost, cumulative ms: pump() wall time, texture creation/upload/unpack, render pipeline creation */
   pumpMs: number; pumpMsMax: number; uploadMs: number; uploadMsMax: number; pipeMs: number; pipeMsMax: number;
@@ -145,7 +145,7 @@ struct QO { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
 `;
 
 export class Player {
-  stats: PlayerStats = { frames: 0, draws: 0, skipped: 0, lateResolves: 0, passes: 0, pipelines: 0, submits: 0, errors: 0, notes: [], texMB: 0, bufMB: 0, textures: 0, buffers: 0,
+  stats: PlayerStats = { frames: 0, draws: 0, nowhere: 0, skipped: 0, lateResolves: 0, passes: 0, pipelines: 0, submits: 0, errors: 0, notes: [], texMB: 0, bufMB: 0, textures: 0, buffers: 0,
     pumpMs: 0, pumpMsMax: 0, uploadMs: 0, uploadMsMax: 0, pipeMs: 0, pipeMsMax: 0, inFlight: 0,
     gameFrames: 0, waits: 0, ahead: 0, ahead2: 0, aheadSamples: 0, upBytes: 0 };
   private texBytes = new Map<number, number>();
@@ -246,6 +246,8 @@ export class Player {
   /** a frame was shown that the screen has not taken yet (cleared at each refresh): the next waits, since a frame drawn
    * over it would never be seen and the GPU's queue would fill with such frames */
   shown = false; private waiting = false; pace = true;
+  /** multisampled targets are drawn with one sample all the same (for measuring; set before the first command) */
+  noAA = false;
   private texScratch = new Uint8Array(0);
   private dec = new TextDecoder();
   onWorkDone: (() => void) | null = null;
@@ -502,7 +504,7 @@ export class Player {
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
       // multisampled (the game's anti-aliasing): drawn into 4 samples, which each pass resolves into s.own, what
       // everything else reads
-      if ((s.usage & 8) && !depth) s.ms = this.dev.createTexture({ label: `surf ${s.id.toString(16)} 4x`, size: [s.w, s.h], format, sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      if ((s.usage & 8) && !depth && !this.noAA) s.ms = this.dev.createTexture({ label: `surf ${s.id.toString(16)} 4x`, size: [s.w, s.h], format, sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT });
     }
     return s.own;
   }
@@ -764,7 +766,11 @@ export class Player {
   }
 
   // ---- work ----
+  /** A viewport without area: D3D9 draws and clears nothing there.  The game draws its shadow map so, a quarter to a
+   * third of a race frame's draws and most of its triangles: it has no surface for one. */
+  private nowhere(): boolean { return !this.vp[2] || !this.vp[3]; }
   private clear(a: number, flags: number, argb: number, z: number, stencil: number, nrects: number) {
+    if (this.nowhere()) return;
     const T = this.targets();
     if (!T) return;
     if (!T.depth) flags &= 1;
@@ -1024,6 +1030,7 @@ export class Player {
     const dn = this.drawNo++;
     if (this.debug.describe?.(dn)) this.log(this.describe(dn, prim, count));
     if (this.debug.skip?.(dn)) return;
+    if (this.nowhere()) { this.stats.nowhere++; return; }
     const VS = this.shaders.get(this.vs), PS = this.shaders.get(this.ps);
     if (!VS?.mod || !PS?.mod || VS.kind !== 0 || PS.kind !== 1) { this.stats.skipped++; if (!this.vs || !this.ps) this.note('draws without a vertex or pixel shader (fixed function) skipped'); return; }
     let nverts = primVerts(prim, count);

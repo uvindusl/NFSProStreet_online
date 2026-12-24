@@ -491,6 +491,10 @@ static uint64_t prim_verts(uint32_t type, uint32_t n) {
     }
 }
 
+/* A viewport without area: nothing drawn or cleared can show.  The game draws its shadow map so, for it has no surface
+ * for one: a quarter to a third of a race frame's draws, and most of its triangles. */
+static int nowhere(void) { return S.vp_set && (!S.vp[2] || !S.vp[3]); }
+
 /* the targets a draw or a clear writes */
 static void need_targets(void) {
     for (int i = 0; i < 4; i++) if (S.rt[i]) need_surf(S.rt[i]);
@@ -753,18 +757,18 @@ void gpu_rec_call(CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r
         break;
     case M_CLEAR: {
         /* (this, Count, pRects, Flags, Color, Z, Stencil) */
-        if (!g_rec) break;
+        if (!g_rec || nowhere()) break;
         need_targets();
         uint32_t n = A(1) <= 64 && A(2) && mem_range_committed(A(2), 16ull * A(1)) ? A(1) : 0;
         const uint32_t w[] = { A(3), A(4), A(5), A(6), n };
         cmd(GR_CLEAR, w, 5, n ? g_mem + A(2) : NULL, 16 * n);
         break; }
     case M_DRAW:
-        if (g_rec) { need_draw(0, A(2), prim_verts(A(1), A(3)), 0, 0); CMD(GR_DRAW, A(1), A(2), A(3)); g_draws++; }
+        if (g_rec && !nowhere()) { need_draw(0, A(2), prim_verts(A(1), A(3)), 0, 0); CMD(GR_DRAW, A(1), A(2), A(3)); g_draws++; }
         break;
     case M_DRAWI:
         /* (this, type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount) */
-        if (g_rec) {
+        if (g_rec && !nowhere()) {
             uint32_t lo = A(3), nv = A(4), l, m;
             uint64_t ni = prim_verts(A(1), A(6));
             if (S.ib && ni < 1u << 24 && idx_range(S.ib, A(5), (uint32_t)ni, A(1) == 3 || A(1) == 5, &l, &m)) { lo = l; nv = m - l + 1; }
@@ -775,7 +779,7 @@ void gpu_rec_call(CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r
         break;
     case M_DRAWUP: {
         /* (this, PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride) */
-        if (!g_rec) break;
+        if (!g_rec || nowhere()) break;
         uint64_t len = prim_verts(A(1), A(2)) * A(4);
         if (!len || len > CHUNK * 8ull || !mem_range_committed(A(3), len)) break;
         need_draw(0, 0, 0, 0, 0);
@@ -786,7 +790,7 @@ void gpu_rec_call(CPU *c, unsigned iface, unsigned m, const char *nm, uint32_t r
     case M_DRAWIUP: {
         /* (this, type, MinVertexIndex, NumVertices, PrimitiveCount, pIndexData, IndexDataFormat,
          *  pVertexStreamZeroData, VertexStreamZeroStride) */
-        if (!g_rec) break;
+        if (!g_rec || nowhere()) break;
         uint64_t ilen = prim_verts(A(1), A(4)) * (A(6) == 102 ? 4u : 2u), vlen = ((uint64_t)A(2) + A(3)) * A(8);
         if (!ilen || ilen > CHUNK || vlen > CHUNK * 8ull || !mem_range_committed(A(5), ilen) || !mem_range_committed(A(7), vlen)) break;
         need_draw(0, 0, 0, 0, 0);
